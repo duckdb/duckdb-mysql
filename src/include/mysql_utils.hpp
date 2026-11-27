@@ -71,6 +71,13 @@ public:
 	static string GetErrorMessage(MYSQL *con);
 	static string GetErrorMessage(MYSQL_STMT *stmt);
 
+	//! Returns the first keyword of the statement (upper-cased), skipping the leading whitespace and comments
+	static string FirstKeyword(const string &sql);
+	//! Whether the statement is a transaction control or a locking statement. Most of these statements cannot be run
+	//! in the prepared statement protocol (BEGIN, START TRANSACTION, SAVEPOINT, LOCK TABLES, XA, ...), none of them
+	//! return a result set
+	static bool IsTransactionControl(const string &sql);
+
 private:
 	static mutex libmariadb_races_lock;
 	static bool real_connect_succeeded_at_least_once;

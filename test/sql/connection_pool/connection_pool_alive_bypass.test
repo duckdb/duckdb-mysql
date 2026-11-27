@@ -1,0 +1,140 @@
+# name: test/sql/connection_pool/connection_pool_alive_bypass.test
+# description: Test connection pool alive bypass window
+# group: [connection_pool]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL)
+
+statement ok
+DETACH s
+
+# the bypass is disabled by default
+
+query I
+SELECT current_setting('mysql_pool_alive_bypass_window_millis')
+----
+0
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL)
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s1 (TYPE MYSQL)
+
+query II
+SELECT catalog_name, alive_bypass_window_millis
+FROM mysql_configure_pool(catalog_name='s')
+----
+s	0
+
+# the connection closed by the server is detected by the health check when it is taken from the pool, it is
+# discarded and a new one is opened
+
+statement ok
+SET VARIABLE killed_id = (SELECT id FROM mysql_query('s', 'SELECT CONNECTION_ID() AS id'))
+
+statement ok
+SET VARIABLE cache_misses_before = (SELECT cache_misses FROM mysql_configure_pool(catalog_name='s'))
+
+statement ok
+CALL mysql_execute('s1', 'KILL CONNECTION ' || getvariable('killed_id'))
+
+# KILL is asynchronous, give the server the time to close the connection
+statement ok
+CALL mysql_execute('s1', 'DO SLEEP(1)')
+
+query I
+SELECT id <> getvariable('killed_id') FROM mysql_query('s', 'SELECT CONNECTION_ID() AS id')
+----
+true
+
+query II
+SELECT total_connections, cache_misses - getvariable('cache_misses_before')
+FROM mysql_configure_pool(catalog_name='s')
+----
+1	1
+
+# the health check query is run every time the connection is taken from the pool
+
+statement ok
+SELECT health_check_query FROM mysql_configure_pool(catalog_name='s', health_check_query='SELECT_FAIL')
+
+statement ok
+SET VARIABLE cache_misses_before = (SELECT cache_misses FROM mysql_configure_pool(catalog_name='s'))
+
+query I
+FROM mysql_query('s', 'SELECT 42')
+----
+42
+
+query I
+FROM mysql_query('s', 'SELECT 43')
+----
+43
+
+query II
+SELECT total_connections, cache_misses - getvariable('cache_misses_before') >= 2
+FROM mysql_configure_pool(catalog_name='s')
+----
+1	true
+
+# within the window the health check query is not run, use a long window so the test does not depend on timing
+
+statement ok
+SELECT alive_bypass_window_millis
+FROM mysql_configure_pool(catalog_name='s', alive_bypass_window_millis=600000)
+
+# the connection is returned to the pool before the window is set, take it out and return it once
+query I
+FROM mysql_query('s', 'SELECT 41')
+----
+41
+
+statement ok
+SET VARIABLE cache_misses_before = (SELECT cache_misses FROM mysql_configure_pool(catalog_name='s'))
+
+query I
+FROM mysql_query('s', 'SELECT 42')
+----
+42
+
+query I
+FROM mysql_query('s', 'SELECT 43')
+----
+43
+
+query II
+SELECT total_connections, cache_misses - getvariable('cache_misses_before')
+FROM mysql_configure_pool(catalog_name='s')
+----
+1	0
+
+statement ok
+DETACH s1
+
+statement ok
+DETACH s
+
+# the setting is applied to the pools of the databases attached after it is set
+
+statement ok
+SET GLOBAL mysql_pool_alive_bypass_window_millis = 42
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL)
+
+query II
+SELECT catalog_name, alive_bypass_window_millis
+FROM mysql_configure_pool(catalog_name='s')
+----
+s	42
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL mysql_pool_alive_bypass_window_millis
