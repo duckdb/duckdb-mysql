@@ -400,6 +400,9 @@ static unique_ptr<FunctionData> MySQLQueryBind(ClientContext &context, TableFunc
 			}
 			return_types.emplace_back(LogicalType::BIGINT);
 			names.emplace_back("rowcount");
+			if (ExtractFlag(input, "suppress_dml_output", false)) {
+				input.table_function.call_return_type = StatementReturnType::NOTHING;
+			}
 			return make_uniq<MySQLQueryBindData>(catalog, std::move(preliminary_queries), sql, user_streaming,
 			                                     pinned_connection_id, clear_catalog_cache);
 		}

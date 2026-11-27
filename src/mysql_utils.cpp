@@ -442,4 +442,34 @@ MYSQL *MySQLUtils::CallMySQLRealConnect(MYSQL *mysql, const char *host, const ch
 	return mysql_real_connect(mysql, host, user, passwd, db, port, unix_socket, clientflag);
 }
 
+string MySQLUtils::FirstKeyword(const string &sql) {
+	idx_t pos = 0;
+	while (pos < sql.size()) {
+		char c = sql[pos];
+		if (StringUtil::CharacterIsSpace(c)) {
+			pos++;
+		} else if (c == '#' || (c == '-' && pos + 2 < sql.size() && sql[pos + 1] == '-' &&
+		                        StringUtil::CharacterIsSpace(sql[pos + 2]))) {
+			auto end = sql.find('\n', pos);
+			pos = end == string::npos ? sql.size() : end + 1;
+		} else if (c == '/' && pos + 1 < sql.size() && sql[pos + 1] == '*') {
+			auto end = sql.find("*/", pos + 2);
+			pos = end == string::npos ? sql.size() : end + 2;
+		} else {
+			break;
+		}
+	}
+	idx_t start = pos;
+	while (pos < sql.size() && StringUtil::CharacterIsAlpha(sql[pos])) {
+		pos++;
+	}
+	return StringUtil::Upper(sql.substr(start, pos - start));
+}
+
+bool MySQLUtils::IsTransactionControl(const string &sql) {
+	static const unordered_set<string> keywords = {"BEGIN",   "START", "COMMIT", "ROLLBACK", "SAVEPOINT",
+	                                               "RELEASE", "LOCK",  "UNLOCK", "XA"};
+	return keywords.count(FirstKeyword(sql)) > 0;
+}
+
 } // namespace duckdb
