@@ -130,12 +130,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	MySQLClosePinnedConnectionFunction close_pinned_connection_function;
 	loader.RegisterFunction(close_pinned_connection_function);
 
-	MySQLCreateParamsFunction create_params_function;
-	loader.RegisterFunction(create_params_function);
-
-	MySQLBindParamsFunction bind_params_function;
-	loader.RegisterFunction(bind_params_function);
-
 	MySQLConfigurePoolFunction configure_pool_function;
 	loader.RegisterFunction(configure_pool_function);
 

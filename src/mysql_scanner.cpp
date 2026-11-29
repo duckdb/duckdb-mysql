@@ -10,7 +10,6 @@
 #include "dbconnector/defer.hpp"
 
 #include "mysql_filter_pushdown.hpp"
-#include "mysql_parameter.hpp"
 #include "mysql_result.hpp"
 #include "storage/mysql_catalog.hpp"
 #include "storage/mysql_connection_pool.hpp"
@@ -43,7 +42,6 @@ struct MySQLGlobalState : public GlobalTableFunctionState {
 	}
 
 	MySQLPooledConnection pinned_connection;
-	vector<Value> params;
 	string scan_query;
 	unique_ptr<MySQLResult> result;
 	MySQLQueryExecState exec_state = MySQLQueryExecState::UNINITIALIZED;
@@ -247,10 +245,6 @@ static vector<Value> ExtractParams(TableFunctionBindInput &input) {
 	vector<Value> params;
 	auto params_it = input.named_parameters.find("params");
 	if (params_it != input.named_parameters.end()) {
-		auto params_handle_it = input.named_parameters.find("params_handle");
-		if (params_handle_it != input.named_parameters.end()) {
-			throw BinderException("Either \"params\" or \"params_handle\" option can be specified, not both");
-		}
 		Value &struct_val = params_it->second;
 		if (struct_val.IsNull()) {
 			throw BinderException("Query parameters cannot be NULL");
@@ -262,24 +256,6 @@ static vector<Value> ExtractParams(TableFunctionBindInput &input) {
 	}
 
 	return params;
-}
-
-static int64_t ExtractParamsHandle(TableFunctionBindInput &input) {
-	auto params_handle_it = input.named_parameters.find("params_handle");
-	if (params_handle_it != input.named_parameters.end()) {
-		Value &bigint_val = params_handle_it->second;
-		if (bigint_val.IsNull()) {
-			throw BinderException("Query parameters handle cannot be NULL");
-		}
-		int64_t params_handle = BigIntValue::Get(bigint_val);
-		auto params_ptr = MySQLParameterHandles::Remove(params_handle);
-		if (params_ptr.get() == nullptr) {
-			throw BinderException("Parameters not found, ID: %lld", params_handle);
-		}
-		MySQLParameterHandles::Add(std::move(params_ptr));
-		return params_handle;
-	}
-	return 0;
 }
 
 static MySQLResultStreamingUser ExtractUserStreaming(TableFunctionBindInput &input) {
@@ -351,16 +327,8 @@ static unique_ptr<FunctionData> MySQLQueryBind(ClientContext &context, TableFunc
 	vector<string> preliminary_queries = ExtractPreliminaryQueries(input);
 	auto sql = input.inputs[1].GetValue<string>();
 	vector<Value> params = ExtractParams(input);
-	int64_t params_handle = ExtractParamsHandle(input);
 	MySQLResultStreamingUser user_streaming = ExtractUserStreaming(input);
 	uint64_t pinned_connection_id = ExtractPinnedConnId(input);
-
-	// Arguments like "params_handle=getvariable('p1')" mark the statement as always requiring a rebind,
-	// that would destroy the bind data (and the params handle it owns) right after PREPARE.
-	// see https://github.com/duckdb/duckdb/pull/27502
-	if (params_handle != 0 && input.binder) {
-		input.binder->GetStatementProperties().always_require_rebind = false;
-	}
 
 	bool tran_restrict_dml = false;
 	try {
@@ -395,7 +363,7 @@ static unique_ptr<FunctionData> MySQLQueryBind(ClientContext &context, TableFunc
 
 		MySQLConnection &conn = *conn_ptr;
 		if (!ExtractFlag(input, "prepare", true)) {
-			if (params.size() > 0 || params_handle != 0) {
+			if (params.size() > 0) {
 				throw BinderException("query parameters cannot be used with 'prepare=FALSE'");
 			}
 			return_types.emplace_back(LogicalType::BIGINT);
@@ -431,9 +399,8 @@ static unique_ptr<FunctionData> MySQLQueryBind(ClientContext &context, TableFunc
 		QueryResult::DeduplicateColumns(names);
 
 		return make_uniq<MySQLQueryBindData>(catalog, std::move(preliminary_queries), sql, std::move(params),
-		                                     params_handle, std::move(stmt->FieldsCopy()), user_streaming,
-		                                     std::move(stmt), prepare_connection_id, pinned_connection_id,
-		                                     clear_catalog_cache);
+		                                     std::move(stmt->FieldsCopy()), user_streaming, std::move(stmt),
+		                                     prepare_connection_id, pinned_connection_id, clear_catalog_cache);
 	} catch (const std::exception &ex) {
 		ErrorData error(ex);
 		throw BinderException("PREPARE error: %s", error.RawMessage());
@@ -469,26 +436,6 @@ static MySQLResultStreaming ResolveStreaming(MySQLQueryBindData &bdata) {
 		throw BinderException("Query result streaming cannot be used along with 'prepare=FALSE' option");
 	}
 	return MySQLResultStreaming::FORCE_MATERIALIZATION;
-}
-
-static const vector<Value> &ResolveParams(const MySQLQueryBindData &bdata, MySQLGlobalState &gstate) {
-	if (bdata.params_handle == 0) {
-		// fixed bind-time params, live until the prepared statement is deallocated
-		return bdata.params;
-	}
-
-	// execute-time params, consumed on execution, must be param-rebind before every execution
-	auto params_ptr = MySQLParameterHandles::Remove(bdata.params_handle);
-	if (params_ptr.get() == nullptr) {
-		throw BinderException("Parameters not found, ID: %lld", bdata.params_handle);
-	}
-	gstate.params.clear();
-	for (Value &par : *params_ptr) {
-		gstate.params.emplace_back(std::move(par));
-	}
-	params_ptr->clear();
-	MySQLParameterHandles::Add(std::move(params_ptr));
-	return gstate.params;
 }
 
 static void SetRowCount(DataChunk &output, int64_t count) {
@@ -541,8 +488,6 @@ static void MySQLQueryScan(ClientContext &context, TableFunctionInput &data, Dat
 			conn.Execute(context, query);
 		}
 
-		const vector<Value> &params = ResolveParams(bdata, gstate);
-
 		if (!bdata.prepared_stmt) {
 			conn.Execute(context, bdata.query);
 			HandleCatalogCache(context, bdata, gstate);
@@ -552,13 +497,9 @@ static void MySQLQueryScan(ClientContext &context, TableFunctionInput &data, Dat
 		}
 
 		if (current_connection_id == bdata.prepare_connection_id) {
-			gstate.result = conn.QueryStmt(context, *bdata.prepared_stmt, params, result_streaming);
-		} else if (bdata.params_handle != 0) {
-			throw InvalidInputException(
-			    "MySQL connection is no longer available to reuse the prepared statement. Use 'params' option instead "
-			    "of 'params_handle' if re-preparing of the statement is acceptable.");
+			gstate.result = conn.QueryStmt(context, *bdata.prepared_stmt, bdata.params, result_streaming);
 		} else {
-			gstate.result = conn.Query(context, bdata.query, params, result_streaming);
+			gstate.result = conn.Query(context, bdata.query, bdata.params, result_streaming);
 		}
 		HandleCatalogCache(context, bdata, gstate);
 		gstate.exec_state = MySQLQueryExecState::EXECUTED;
@@ -579,7 +520,6 @@ static FunctionSignature MySQLQuerySignature(bool stream_results, bool suppress_
 	    .AddParameter("sql", LogicalType::VARCHAR)
 	    .WithTypedKwargs("options", [&](TypedKwargs &options) {
 		    options.Add("params", LogicalType::ANY);
-		    options.Add("params_handle", LogicalType::BIGINT);
 		    if (stream_results) {
 			    options.Add("stream_results", LogicalType::BOOLEAN);
 		    }
@@ -665,12 +605,6 @@ MySQLClosePinnedConnectionFunction::MySQLClosePinnedConnectionFunction()
 	SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	SetFallible();
 	SetVolatile();
-}
-
-MySQLQueryBindData::~MySQLQueryBindData() {
-	if (params_handle > 0) {
-		MySQLParameterHandles::Remove(params_handle);
-	}
 }
 
 } // namespace duckdb
