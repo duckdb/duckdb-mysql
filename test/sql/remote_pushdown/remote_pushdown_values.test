@@ -1,0 +1,91 @@
+# name: test/sql/remote_pushdown/remote_pushdown_values.test
+# description: Push down VALUES lists (EXPRESSION_LIST table references)
+# group: [remote_pushdown]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+statement ok
+CREATE OR REPLACE TABLE s.pv (a INTEGER PRIMARY KEY, b INTEGER)
+
+statement ok
+INSERT INTO s.pv VALUES (1, 0), (2, 0)
+
+# the default VALUES column names (col0, col1, ...) are available on the server
+query II
+explain SELECT pv.a, v.col1 FROM s.pv, (VALUES (1, 10), (2, 20)) v WHERE pv.a = v.col0
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query II
+SELECT pv.a, v.col1 FROM s.pv, (VALUES (1, 10), (2, 20)) v WHERE pv.a = v.col0 ORDER BY pv.a
+----
+1	10
+2	20
+
+# repeated values in the first row do not produce duplicate column names
+query III
+SELECT pv.a, v.col0, v.col1 FROM s.pv JOIN (VALUES (1, 1), (2, 2)) v ON pv.a = v.col0 ORDER BY pv.a
+----
+1	1	1
+2	2	2
+
+# NULLs and strings in the list
+query IIT
+SELECT pv.a, v.col0, v.col1 FROM s.pv LEFT JOIN (VALUES (NULL, 'x'), (2, 'y')) v ON pv.a = v.col0 ORDER BY pv.a
+----
+1	NULL	NULL
+2	2	y
+
+# a single-row list
+query II
+SELECT pv.a, v.col0 FROM s.pv, (VALUES (2)) v WHERE pv.a = v.col0
+----
+2	2
+
+# CTE column names applied to a VALUES list
+query II
+WITH v(x, y) AS (VALUES (1, 100), (2, 200)) SELECT pv.a, v.y FROM s.pv JOIN v ON pv.a = v.x ORDER BY pv.a
+----
+1	100
+2	200
+
+# UPDATE ... FROM a VALUES list without a CTE is pushed down
+query II
+explain UPDATE s.pv SET b = v.col1 FROM (VALUES (1, 1), (2, 2)) v WHERE s.pv.a = v.col0
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+statement ok
+UPDATE s.pv SET b = v.col1 FROM (VALUES (1, 1), (2, 2)) v WHERE s.pv.a = v.col0
+
+query II
+SELECT a, b FROM s.pv ORDER BY a
+----
+1	1
+2	2
+
+# DELETE with a VALUES list in a subquery is pushed down
+statement ok
+INSERT INTO s.pv VALUES (3, 3)
+
+query II
+explain DELETE FROM s.pv WHERE a IN (SELECT col0 FROM (VALUES (3), (4)))
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+statement ok
+DELETE FROM s.pv WHERE a IN (SELECT col0 FROM (VALUES (3), (4)))
+
+query II
+SELECT a, b FROM s.pv ORDER BY a
+----
+1	1
+2	2
+
+statement ok
+DROP TABLE s.pv

@@ -1039,8 +1039,8 @@ bool MySQLCapabilities::SupportsPushdown(const TableRef &ref) {
 		// mysql doesn't support any table functions
 		return false;
 	case TableReferenceType::EXPRESSION_LIST:
-		// VALUES lists are serialized without the ROW(...) keyword MySQL requires in a FROM clause
-		return false;
+		// VALUES lists are serialized as a UNION ALL of SELECTs
+		return true;
 	default:
 		// pivot references, column data references, ... - not supported
 		return false;
@@ -1197,6 +1197,12 @@ bool MySQLCapabilities::SupportsPushdown(const QueryNode &node) {
 		return false;
 	}
 	if (!SupportsCTEMap(node.cte_map)) {
+		return false;
+	}
+	if (!node.cte_map.map.empty() &&
+	    (node.type == QueryNodeType::UPDATE_QUERY_NODE || node.type == QueryNodeType::DELETE_QUERY_NODE) &&
+	    !version.SupportsCTEsInDML()) {
+		// WITH ... UPDATE / WITH ... DELETE require MySQL 8.0 / MariaDB 12.3
 		return false;
 	}
 	switch (node.type) {

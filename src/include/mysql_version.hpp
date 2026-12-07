@@ -31,6 +31,7 @@ struct MySQLVersion {
 	bool IsAtLeast(idx_t major_p, idx_t minor_p, idx_t patch_p) const;
 	bool SupportsWindowFunctions() const;
 	bool SupportsCTEs() const;
+	bool SupportsCTEsInDML() const;
 	bool SupportsExceptIntersect(bool all) const;
 
 	//! The NO PAD binary collation used to give string literals byte-wise comparison
