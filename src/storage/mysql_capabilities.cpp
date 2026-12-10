@@ -400,8 +400,13 @@ bool MySQLCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
 	// find the first select-list item that defines each alias
 	case_insensitive_map_t<idx_t> alias_definitions;
 	for (idx_t i = 0; i < select.select_list.size(); i++) {
-		auto &alias = select.select_list[i]->GetAlias().GetIdentifierName();
-		if (!alias.empty() && alias_definitions.find(alias) == alias_definitions.end()) {
+		// an unaliased item has an unset alias, which has no name to read
+		auto &alias_identifier = select.select_list[i]->GetAlias();
+		if (alias_identifier.empty()) {
+			continue;
+		}
+		auto &alias = alias_identifier.GetIdentifierName();
+		if (alias_definitions.find(alias) == alias_definitions.end()) {
 			alias_definitions[alias] = i;
 		}
 	}
@@ -497,8 +502,9 @@ bool MySQLCapabilities::SupportsOrderEntries(const vector<OrderByNode> &orders,
 			if (!colref.IsQualified() && select_list) {
 				auto &colname = colref.GetColumnName().GetIdentifierName();
 				for (auto &select_item : *select_list) {
-					auto &alias = select_item->GetAlias().GetIdentifierName();
-					if (!alias.empty() && StringUtil::CIEquals(alias, colname)) {
+					// an unaliased item has an unset alias, which has no name to read
+					auto &alias = select_item->GetAlias();
+					if (!alias.empty() && StringUtil::CIEquals(alias.GetIdentifierName(), colname)) {
 						if (ExpressionHasAggregate(*select_item)) {
 							if (version.server_type == MySQLServerType::MARIADB) {
 								return false;
