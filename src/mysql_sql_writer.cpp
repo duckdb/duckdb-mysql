@@ -610,7 +610,8 @@ string MySQLSQLWriter::WriteTableRef(const TableRef &ref) {
 	case TableReferenceType::SUBQUERY: {
 		auto &subquery = ref.Cast<SubqueryRef>();
 		// MySQL requires an alias for every derived table - generate one if there is none
-		string alias = subquery.alias.GetIdentifierName();
+		// (the alias of an unaliased subquery is unset, it has no name to read)
+		string alias = subquery.alias.empty() ? string() : subquery.alias.GetIdentifierName();
 		if (alias.empty()) {
 			alias = "mysql_unnamed_subquery" + to_string(++unnamed_subquery_index);
 		}
