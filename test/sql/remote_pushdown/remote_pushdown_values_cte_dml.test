@@ -1,0 +1,70 @@
+# name: test/sql/remote_pushdown/remote_pushdown_values_cte_dml.test
+# description: Push down UPDATE / DELETE statements with a VALUES CTE (WITH ... UPDATE requires MySQL 8.0 / MariaDB 12.3)
+# group: [remote_pushdown]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+require-env ORACLE_MYSQL_SERVER
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+statement ok
+CREATE OR REPLACE TABLE s.pv (a INTEGER PRIMARY KEY, b INTEGER)
+
+statement ok
+INSERT INTO s.pv VALUES (1, 0), (2, 0)
+
+# repeated values in the first row of the VALUES list
+query II
+explain WITH v(a, b) AS (VALUES (1, 1), (2, 2)) UPDATE s.pv SET b = v.b FROM v WHERE s.pv.a = v.a
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+statement ok
+WITH v(a, b) AS (VALUES (1, 1), (2, 2)) UPDATE s.pv SET b = v.b FROM v WHERE s.pv.a = v.a
+
+query II
+SELECT a, b FROM s.pv ORDER BY a
+----
+1	1
+2	2
+
+# the CTE is referenced in the FROM clause and in a subquery in the WHERE clause
+statement ok
+WITH v(a, b) AS (VALUES (1, 30), (2, 40))
+UPDATE s.pv SET b = v.b FROM v WHERE s.pv.a = v.a AND v.a IN (SELECT a FROM v)
+
+query II
+SELECT a, b FROM s.pv ORDER BY a
+----
+1	30
+2	40
+
+# the CTE is only referenced in the WHERE clause
+query II
+explain WITH v(a) AS (VALUES (1)) UPDATE s.pv SET b = 99 WHERE a IN (SELECT a FROM v)
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+statement ok
+WITH v(a) AS (VALUES (1)) UPDATE s.pv SET b = 99 WHERE a IN (SELECT a FROM v)
+
+query II
+SELECT a, b FROM s.pv ORDER BY a
+----
+1	99
+2	40
+
+statement ok
+WITH v(a) AS (VALUES (2), (3)) DELETE FROM s.pv WHERE a IN (SELECT a FROM v)
+
+query II
+SELECT a, b FROM s.pv ORDER BY a
+----
+1	99
+
+statement ok
+DROP TABLE s.pv

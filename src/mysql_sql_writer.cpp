@@ -32,6 +32,7 @@
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
@@ -617,6 +618,33 @@ string MySQLSQLWriter::WriteTableRef(const TableRef &ref) {
 		}
 		return "(" + WriteQueryNode(*subquery.subquery->node) + ") AS " + WriteIdentifier(alias);
 	}
+	case TableReferenceType::EXPRESSION_LIST: {
+		// MySQL and MariaDB name the columns of a VALUES table differently from DuckDB (column_0 / the values
+		// of the first row) - write the list as a UNION ALL whose first SELECT names the columns like DuckDB
+		auto &expr_list = ref.Cast<ExpressionListRef>();
+		string result = "(";
+		for (idx_t row_idx = 0; row_idx < expr_list.values.size(); row_idx++) {
+			auto &row = expr_list.values[row_idx];
+			result += row_idx == 0 ? "SELECT " : " UNION ALL SELECT ";
+			for (idx_t col_idx = 0; col_idx < row.size(); col_idx++) {
+				if (col_idx > 0) {
+					result += ", ";
+				}
+				result += WriteExpression(*row[col_idx]);
+				if (row_idx == 0) {
+					string name = col_idx < expr_list.expected_names.size()
+					                  ? expr_list.expected_names[col_idx].GetIdentifierName()
+					                  : "col" + to_string(col_idx);
+					result += " AS " + WriteIdentifier(name);
+				}
+			}
+		}
+		string alias = ref.alias.GetIdentifierName();
+		if (alias.empty()) {
+			alias = "mysql_unnamed_subquery" + to_string(++unnamed_subquery_index);
+		}
+		return result + ") AS " + WriteIdentifier(alias);
+	}
 	default:
 		throw InternalException("MySQLSQLWriter: unsupported table ref type - should have been blocked by "
 		                        "SupportsPushdown");
@@ -821,9 +849,20 @@ string MySQLSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 		result += ", " + WriteTableRef(*node.from_table);
 	}
 	result += " SET ";
+	string target_alias;
+	if (node.table && node.from_table) {
+		if (!node.table->alias.empty()) {
+			target_alias = node.table->alias.GetIdentifierName();
+		} else if (node.table->type == TableReferenceType::BASE_TABLE) {
+			target_alias = node.table->Cast<BaseTableRef>().Table().GetIdentifierName();
+		}
+	}
 	for (idx_t i = 0; i < node.set_info->columns.size(); i++) {
 		if (i > 0) {
 			result += ", ";
+		}
+		if (!target_alias.empty()) {
+			result += WriteIdentifier(target_alias) + ".";
 		}
 		result += WriteIdentifier(node.set_info->columns[i].GetIdentifierName()) + " = " +
 		          WriteExpression(*node.set_info->expressions[i]);

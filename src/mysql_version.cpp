@@ -63,6 +63,17 @@ bool MySQLVersion::SupportsCTEs() const {
 	return SupportsWindowFunctions();
 }
 
+//! Whether the server supports a WITH clause in front of UPDATE / DELETE statements
+bool MySQLVersion::SupportsCTEsInDML() const {
+	switch (server_type) {
+	case MySQLServerType::MARIADB:
+		// WITH ... UPDATE / WITH ... DELETE: MariaDB 12.3
+		return IsAtLeast(12, 3, 0);
+	default:
+		return SupportsCTEs();
+	}
+}
+
 //! Whether the server supports the EXCEPT / INTERSECT set operations
 bool MySQLVersion::SupportsExceptIntersect(bool all) const {
 	switch (server_type) {
