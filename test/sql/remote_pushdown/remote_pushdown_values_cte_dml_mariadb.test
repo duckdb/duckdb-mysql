@@ -1,0 +1,66 @@
+# name: test/sql/remote_pushdown/remote_pushdown_values_cte_dml_mariadb.test
+# description: UPDATE / DELETE with a VALUES CTE on MariaDB - pushed down on MariaDB 12.3+, rejected on older servers
+# group: [remote_pushdown]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+require-env MARIADB_SERVER
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+# whether the server supports WITH ... UPDATE / WITH ... DELETE (MariaDB 12.3)
+statement ok
+CREATE TEMPORARY TABLE server_info AS SELECT cte_dml::BOOLEAN AS cte_dml FROM mysql_query('s', 'SELECT
+  SUBSTRING_INDEX(VERSION(), ''.'', 1) * 100 + SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), ''.'', 2), ''.'', -1) >= 1203
+  AS cte_dml')
+
+statement ok
+CREATE OR REPLACE TABLE s.pv_cte_dml (a INTEGER PRIMARY KEY, b INTEGER)
+
+statement ok
+INSERT INTO s.pv_cte_dml VALUES (1, 0), (2, 0), (3, 0)
+
+# older servers: the statement is not pushed down and DuckDB cannot execute it locally - pushing it down
+# anyway would fail with a MariaDB syntax error instead
+statement maybe
+WITH v(a) AS (VALUES (1), (2)) UPDATE s.pv_cte_dml SET b = 99 WHERE a IN (SELECT a FROM v)
+----
+UPDATE syntax not supported
+
+query II
+SELECT a, b = CASE WHEN cte_dml AND a IN (1, 2) THEN 99 ELSE 0 END FROM s.pv_cte_dml, server_info ORDER BY a
+----
+1	true
+2	true
+3	true
+
+# the CTE is referenced in the FROM clause - both tables have a column "b"
+statement maybe
+WITH v(a, b) AS (VALUES (1, 30), (2, 40)) UPDATE s.pv_cte_dml SET b = v.b FROM v WHERE s.pv_cte_dml.a = v.a
+----
+UPDATE syntax not supported
+
+query II
+SELECT a, b = CASE WHEN NOT cte_dml THEN 0 WHEN a = 1 THEN 30 WHEN a = 2 THEN 40 ELSE 0 END
+FROM s.pv_cte_dml, server_info ORDER BY a
+----
+1	true
+2	true
+3	true
+
+statement maybe
+WITH v(a) AS (VALUES (2), (4)) DELETE FROM s.pv_cte_dml WHERE a IN (SELECT a FROM v)
+----
+DELETE syntax not supported
+
+query I
+SELECT (SELECT list(a ORDER BY a) FROM s.pv_cte_dml) = CASE WHEN cte_dml THEN [1, 3] ELSE [1, 2, 3] END
+FROM server_info
+----
+true
+
+statement ok
+DROP TABLE s.pv_cte_dml

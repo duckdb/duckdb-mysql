@@ -1045,7 +1045,8 @@ bool MySQLCapabilities::SupportsPushdown(const TableRef &ref) {
 		// mysql doesn't support any table functions
 		return false;
 	case TableReferenceType::EXPRESSION_LIST:
-		// VALUES lists are serialized as a UNION ALL of SELECTs
+		// VALUES lists are serialized as a UNION ALL of SELECTs. Note: MySQL unifies the column types of
+		// mixed rows like (1), ('x') without errors, where DuckDB fails to cast 'x' to INTEGER
 		return true;
 	default:
 		// pivot references, column data references, ... - not supported
