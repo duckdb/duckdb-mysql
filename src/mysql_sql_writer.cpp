@@ -5,6 +5,8 @@
 #include "duckdb.hpp"
 #include "duckdb/common/index_map.hpp"
 #include "duckdb/common/logical_type_info.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -42,13 +44,13 @@
 
 namespace duckdb {
 
-MySQLSQLWriter::MySQLSQLWriter(ClientContext &context, const MySQLVersion &version)
-    : context(context), binary_collation(version.GetBinaryCollation()) {
+MySQLSQLWriter::MySQLSQLWriter(ClientContext &context, const MySQLVersion &version, optional_ptr<Catalog> catalog)
+    : context(context), binary_collation(version.GetBinaryCollation()), catalog(catalog), type_config(context) {
 }
 
-vector<string> MySQLSQLWriter::ToStatements(ClientContext &context, const MySQLVersion &version,
+vector<string> MySQLSQLWriter::ToStatements(ClientContext &context, const MySQLVersion &version, Catalog &catalog,
                                             const QueryNode &node) {
-	MySQLSQLWriter writer(context, version);
+	MySQLSQLWriter writer(context, version, catalog);
 	vector<string> statements;
 	statements.emplace_back(writer.WriteQueryNode(node));
 	return statements;
@@ -182,6 +184,18 @@ string MySQLSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpress
 	return result;
 }
 
+//! The names of the column reference as they are written: "schema.table.column" references are written as
+//! "table.column", as the tables with date columns are replaced with derived tables that keep only the table name
+//! (MySQL cannot qualify the columns of a derived table with a schema). The table names within a FROM clause are
+//! unique (see MySQLCollectJoinTableNames), so the reference refers to the same table.
+static vector<Identifier> MySQLColumnRefNames(const ColumnRefExpression &column_ref) {
+	auto &names = column_ref.ColumnNames();
+	if (names.size() == 3) {
+		return vector<Identifier>(names.begin() + 1, names.end());
+	}
+	return names;
+}
+
 string MySQLSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 	// SQL value functions without parentheses (CURRENT_TIMESTAMP, ...) are parsed as unqualified
 	// column references - write the ones MySQL supports in the same form unquoted, so MySQL
@@ -191,12 +205,25 @@ string MySQLSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 	if (!column_ref.IsQualified() && MYSQL_VALUE_FUNCTIONS.count(column_ref.GetColumnName().GetIdentifierName()) > 0) {
 		return StringUtil::Upper(column_ref.GetColumnName().GetIdentifierName());
 	}
+	auto names = MySQLColumnRefNames(column_ref);
 	string result;
-	for (auto &column_name : column_ref.ColumnNames()) {
+	for (auto &column_name : names) {
 		if (!result.empty()) {
 			result += ".";
 		}
 		result += WriteIdentifier(column_name.GetIdentifierName());
+	}
+	if (dml_target.active) {
+		// a date column of the UPDATE / DELETE target table: unqualified references are only resolved against the
+		// target outside of subqueries (inside them they may refer to the tables of the subquery)
+		bool is_target_date_column =
+		    (names.size() == 1 && query_depth == dml_target.query_depth &&
+		     dml_target.date_columns.count(names[0].GetIdentifierName()) > 0) ||
+		    (names.size() == 2 && StringUtil::CIEquals(names[0].GetIdentifierName(), dml_target.binding_name) &&
+		     dml_target.date_columns.count(names[1].GetIdentifierName()) > 0);
+		if (is_target_date_column) {
+			return MySQLTypes::WriteNormalizedDate(type_config, result);
+		}
 	}
 	return result;
 }
@@ -551,20 +578,250 @@ string MySQLSQLWriter::WriteExpression(const ParsedExpression &expr) {
 //===--------------------------------------------------------------------===//
 // Table references
 //===--------------------------------------------------------------------===//
-string MySQLSQLWriter::WriteTableRef(const TableRef &ref) {
-	switch (ref.type) {
-	case TableReferenceType::BASE_TABLE: {
-		auto &base = ref.Cast<BaseTableRef>();
-		string result;
-		if (!base.GetQualifiedName().Schema().empty()) {
-			result += WriteIdentifier(base.GetQualifiedName().Schema().GetIdentifierName()) + ".";
-		}
-		result += WriteIdentifier(base.Table().GetIdentifierName());
-		if (!base.alias.empty()) {
-			result += " AS " + WriteIdentifier(base.alias.GetIdentifierName());
-		}
+string MySQLSQLWriter::WriteBaseTableRef(const BaseTableRef &base) {
+	string result;
+	if (!base.GetQualifiedName().Schema().empty()) {
+		result += WriteIdentifier(base.GetQualifiedName().Schema().GetIdentifierName()) + ".";
+	}
+	result += WriteIdentifier(base.Table().GetIdentifierName());
+	if (!base.alias.empty()) {
+		result += " AS " + WriteIdentifier(base.alias.GetIdentifierName());
+	}
+	return result;
+}
+
+optional_ptr<TableCatalogEntry> MySQLSQLWriter::LookupTable(const BaseTableRef &base) {
+	if (!catalog) {
+		return nullptr;
+	}
+	auto &schema = base.GetQualifiedName().Schema();
+	if (schema.empty() && cte_names.count(base.Table().GetIdentifierName()) > 0) {
+		// a reference to a CTE
+		return nullptr;
+	}
+	QualifiedName name(catalog->GetName(), schema.empty() ? Identifier(DEFAULT_SCHEMA) : schema, base.Table());
+	return Catalog::GetEntry<TableCatalogEntry>(context, name, OnEntryNotFound::RETURN_NULL);
+}
+
+case_insensitive_set_t MySQLSQLWriter::GetDateColumns(const BaseTableRef &base) {
+	case_insensitive_set_t result;
+	auto table = LookupTable(base);
+	if (!table) {
 		return result;
 	}
+	for (auto &column : table->GetColumns().Logical()) {
+		if (MySQLTypes::IsDateTimeType(column.GetType())) {
+			result.insert(column.GetName().GetIdentifierName());
+		}
+	}
+	return result;
+}
+
+static string MySQLBindingName(const TableRef &ref) {
+	if (!ref.alias.empty()) {
+		return ref.alias.GetIdentifierName();
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		return ref.Cast<BaseTableRef>().Table().GetIdentifierName();
+	}
+	return string();
+}
+
+//! Whether the expression is a reference to one of the date columns of the table with the binding name
+static bool MySQLIsDateColumnRef(const ParsedExpression &expr, const string &binding_name,
+                                 const case_insensitive_set_t &date_columns) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto names = MySQLColumnRefNames(expr.Cast<ColumnRefExpression>());
+	if (names.size() == 1) {
+		return date_columns.count(names[0].GetIdentifierName()) > 0;
+	}
+	return names.size() == 2 && StringUtil::CIEquals(names[0].GetIdentifierName(), binding_name) &&
+	       date_columns.count(names[1].GetIdentifierName()) > 0;
+}
+
+//! Whether the expression is a literal (casts of literals are evaluated locally)
+static bool MySQLIsLiteral(const ParsedExpression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT:
+		return true;
+	case ExpressionClass::CAST:
+		return expr.Cast<CastExpression>().Child().GetExpressionClass() == ExpressionClass::CONSTANT;
+	default:
+		return false;
+	}
+}
+
+string MySQLSQLWriter::WriteRawDateCondition(const ParsedExpression &conjunct, const string &binding_name,
+                                             const case_insensitive_set_t &date_columns) {
+	// a simple predicate "P(col)" on a date column, written against the stored values: the values that are read as
+	// NULL ("Z(col)") are excluded or, when P(NULL) is TRUE (IS NULL), included. Unlike the predicate against the
+	// normalized column, this can use an index on the column.
+	optional_ptr<const ParsedExpression> column;
+	bool null_matches = false;
+	switch (conjunct.GetExpressionClass()) {
+	case ExpressionClass::COMPARISON: {
+		switch (conjunct.GetExpressionType()) {
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOTEQUAL:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			break;
+		default:
+			return string();
+		}
+		auto &comparison = conjunct.Cast<ComparisonExpression>();
+		if (MySQLIsLiteral(comparison.Right())) {
+			column = comparison.Left();
+		} else if (MySQLIsLiteral(comparison.Left())) {
+			column = comparison.Right();
+		}
+		break;
+	}
+	case ExpressionClass::BETWEEN: {
+		auto &between = conjunct.Cast<BetweenExpression>();
+		if (MySQLIsLiteral(between.LowerBound()) && MySQLIsLiteral(between.UpperBound())) {
+			column = between.Input();
+		}
+		break;
+	}
+	case ExpressionClass::OPERATOR: {
+		auto &op = conjunct.Cast<OperatorExpression>();
+		auto &children = op.GetChildren();
+		if (children.empty()) {
+			return string();
+		}
+		switch (conjunct.GetExpressionType()) {
+		case ExpressionType::OPERATOR_IS_NULL:
+			null_matches = true;
+			break;
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+			break;
+		case ExpressionType::COMPARE_IN:
+		case ExpressionType::COMPARE_NOT_IN:
+			for (idx_t i = 1; i < children.size(); i++) {
+				if (!MySQLIsLiteral(*children[i])) {
+					return string();
+				}
+			}
+			break;
+		default:
+			return string();
+		}
+		column = *children[0];
+		break;
+	}
+	default:
+		return string();
+	}
+	if (!column || !MySQLIsDateColumnRef(*column, binding_name, date_columns)) {
+		return string();
+	}
+	// write the predicate and the column against the stored values
+	auto dml_target_active = dml_target.active;
+	dml_target.active = false;
+	auto predicate = WriteExpression(conjunct);
+	auto column_sql = WriteExpression(*column);
+	dml_target.active = dml_target_active;
+	auto null_date = MySQLTypes::WriteNullDateCondition(type_config, column_sql);
+	if (null_matches) {
+		return "(" + predicate + " OR " + null_date + ")";
+	}
+	return "(" + predicate + " AND NOT " + null_date + ")";
+}
+
+//! Collect the conjuncts of the top-level AND
+static void MySQLCollectConjuncts(const ParsedExpression &expr, vector<reference<const ParsedExpression>> &result) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<ConjunctionExpression>().GetChildren()) {
+			MySQLCollectConjuncts(*child, result);
+		}
+		return;
+	}
+	result.push_back(expr);
+}
+
+string MySQLSQLWriter::WriteNormalizedBaseTableRef(const BaseTableRef &base,
+                                                   optional_ptr<const ParsedExpression> where_clause) {
+	auto table = LookupTable(base);
+	if (!table) {
+		return WriteBaseTableRef(base);
+	}
+	case_insensitive_set_t date_columns;
+	string select_list;
+	for (auto &column : table->GetColumns().Logical()) {
+		auto column_name = column.GetName().GetIdentifierName();
+		auto column_sql = WriteIdentifier(column_name);
+		if (!select_list.empty()) {
+			select_list += ", ";
+		}
+		if (MySQLTypes::IsDateTimeType(column.GetType())) {
+			date_columns.insert(column_name);
+			select_list += MySQLTypes::WriteNormalizedDate(type_config, column_sql) + " AS " + column_sql;
+		} else {
+			select_list += column_sql;
+		}
+	}
+	if (date_columns.empty()) {
+		return WriteBaseTableRef(base);
+	}
+	// the derived table keeps the binding name of the table, MySQL merges it into the outer query
+	auto binding_name = MySQLBindingName(base);
+	string result = "(SELECT " + select_list + " FROM " + WriteBaseTableRef(base);
+	if (where_clause) {
+		// the outer WHERE clause compares the normalized values, which cannot use an index on the date column - repeat
+		// the simple predicates on the date columns against the stored values within the derived table
+		vector<reference<const ParsedExpression>> conjuncts;
+		MySQLCollectConjuncts(*where_clause, conjuncts);
+		vector<string> conditions;
+		for (auto &conjunct : conjuncts) {
+			auto condition = WriteRawDateCondition(conjunct.get(), binding_name, date_columns);
+			if (!condition.empty()) {
+				conditions.push_back(std::move(condition));
+			}
+		}
+		if (!conditions.empty()) {
+			result += " WHERE " + StringUtil::Join(conditions, " AND ");
+		}
+	}
+	result += ") AS " + WriteIdentifier(binding_name);
+	return result;
+}
+
+void MySQLSQLWriter::SetDMLTarget(const TableRef &target) {
+	dml_target = DMLTarget();
+	if (target.type != TableReferenceType::BASE_TABLE) {
+		return;
+	}
+	dml_target.date_columns = GetDateColumns(target.Cast<BaseTableRef>());
+	dml_target.binding_name = MySQLBindingName(target);
+	dml_target.query_depth = query_depth;
+	dml_target.active = !dml_target.date_columns.empty();
+}
+
+string MySQLSQLWriter::WriteDMLWhereClause(const ParsedExpression &condition) {
+	if (!dml_target.active) {
+		return WriteExpression(condition);
+	}
+	// the simple predicates on the date columns of the target are written against the stored values, so that
+	// they can use an index on the column
+	vector<reference<const ParsedExpression>> conjuncts;
+	MySQLCollectConjuncts(condition, conjuncts);
+	vector<string> conditions;
+	for (auto &conjunct : conjuncts) {
+		auto raw_condition = WriteRawDateCondition(conjunct.get(), dml_target.binding_name, dml_target.date_columns);
+		conditions.push_back(raw_condition.empty() ? WriteExpression(conjunct.get()) : std::move(raw_condition));
+	}
+	return "(" + StringUtil::Join(conditions, " AND ") + ")";
+}
+
+string MySQLSQLWriter::WriteTableRef(const TableRef &ref) {
+	switch (ref.type) {
+	case TableReferenceType::BASE_TABLE:
+		return WriteNormalizedBaseTableRef(ref.Cast<BaseTableRef>());
 	case TableReferenceType::JOIN: {
 		auto &join = ref.Cast<JoinRef>();
 		string result = "(" + WriteTableRef(*join.left) + " ";
@@ -808,7 +1065,11 @@ string MySQLSQLWriter::WriteSelectNode(const SelectNode &node) {
 			}
 		}
 	}
-	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
+	if (node.from_table && node.from_table->type == TableReferenceType::BASE_TABLE) {
+		// the only table, the WHERE clause can only refer to its columns (or to the outer queries)
+		result +=
+		    " FROM " + WriteNormalizedBaseTableRef(node.from_table->Cast<BaseTableRef>(), node.where_clause.get());
+	} else if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
 		result += " FROM " + WriteTableRef(*node.from_table);
 	} else if (node.where_clause || node.having || !node.groups.grouping_sets.empty()) {
 		// MariaDB requires a FROM clause when WHERE / GROUP BY / HAVING is present
@@ -844,11 +1105,14 @@ string MySQLSQLWriter::WriteSelectNode(const SelectNode &node) {
 string MySQLSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	string result = WriteCTEMap(node.cte_map);
 	result += "UPDATE ";
-	result += WriteTableRef(*node.table);
+	// the target table cannot be a derived table, the references to its date columns are normalized instead
+	result += node.table->type == TableReferenceType::BASE_TABLE ? WriteBaseTableRef(node.table->Cast<BaseTableRef>())
+	                                                             : WriteTableRef(*node.table);
 	if (node.from_table) {
 		result += ", " + WriteTableRef(*node.from_table);
 	}
 	result += " SET ";
+	SetDMLTarget(*node.table);
 	string target_alias;
 	if (node.table && node.from_table) {
 		if (!node.table->alias.empty()) {
@@ -868,7 +1132,7 @@ string MySQLSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 		          WriteExpression(*node.set_info->expressions[i]);
 	}
 	if (node.set_info->condition) {
-		result += " WHERE " + WriteExpression(*node.set_info->condition);
+		result += " WHERE " + WriteDMLWhereClause(*node.set_info->condition);
 	}
 	if (!node.returning_list.empty()) {
 		throw InternalException("MySQLSQLWriter: RETURNING clause should have been blocked by SupportsPushdown");
@@ -880,7 +1144,9 @@ string MySQLSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 string MySQLSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	string result = WriteCTEMap(node.cte_map);
 	result += "DELETE FROM ";
-	result += WriteTableRef(*node.table);
+	// the target table cannot be a derived table, the references to its date columns are normalized instead
+	result += node.table->type == TableReferenceType::BASE_TABLE ? WriteBaseTableRef(node.table->Cast<BaseTableRef>())
+	                                                             : WriteTableRef(*node.table);
 	if (!node.using_clauses.empty()) {
 		result += " USING ";
 		for (idx_t i = 0; i < node.using_clauses.size(); i++) {
@@ -890,8 +1156,9 @@ string MySQLSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 			result += WriteTableRef(*node.using_clauses[i]);
 		}
 	}
+	SetDMLTarget(*node.table);
 	if (node.condition) {
-		result += " WHERE " + WriteExpression(*node.condition);
+		result += " WHERE " + WriteDMLWhereClause(*node.condition);
 	}
 	if (!node.returning_list.empty()) {
 		throw InternalException("MySQLSQLWriter: RETURNING clause should have been blocked by SupportsPushdown");
@@ -935,6 +1202,25 @@ string MySQLSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 }
 
 string MySQLSQLWriter::WriteQueryNode(const QueryNode &node) {
+	// the CTEs are visible within the node, including the nested query nodes
+	for (auto &cte : node.cte_map.map) {
+		cte_names[cte.first.GetIdentifierName()]++;
+	}
+	query_depth++;
+	auto dml_target_p = dml_target;
+	auto result = WriteQueryNodeInternal(node);
+	dml_target = std::move(dml_target_p);
+	query_depth--;
+	for (auto &cte : node.cte_map.map) {
+		auto entry = cte_names.find(cte.first.GetIdentifierName());
+		if (--entry->second == 0) {
+			cte_names.erase(entry);
+		}
+	}
+	return result;
+}
+
+string MySQLSQLWriter::WriteQueryNodeInternal(const QueryNode &node) {
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE:
 		return WriteSelectNode(node.Cast<SelectNode>());

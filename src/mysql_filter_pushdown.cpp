@@ -10,6 +10,7 @@
 #include "dbconnector/table_scan/filter_util.hpp"
 
 #include "mysql_scanner.hpp"
+#include "mysql_types.hpp"
 #include "storage/mysql_catalog.hpp"
 
 namespace duckdb {
@@ -104,8 +105,28 @@ dbconnector::table_scan::FilterPushdown::Config MySQLFilterPushdown::CreatePushd
 	                                                version.GetBinaryCollation(), WriteDistinctFrom, GetConstantRange);
 }
 
-string MySQLFilterPushdown::TransformFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
-                                             const vector<string> &names) {
+//! Zero (and, optionally, incomplete) dates are read as NULL, but MySQL evaluates the filter against the stored
+//! value - rewrite the filter "P(col)" into "(P(col) AND NOT Z(col)) OR (Z(col) AND P(NULL))", where Z(col) is TRUE
+//! for the stored values that are read as NULL. P(NULL) is a constant expression, so MySQL folds it and can still
+//! use an index on the column for P(col).
+static string WriteDateTimeFilter(const dbconnector::table_scan::FilterPushdown::Config &config,
+                                  const MySQLTypeConfig &type_config, const string &column_name,
+                                  const TableFilter &filter, const string &column_filter) {
+	using namespace dbconnector;
+
+	auto &expr = table_scan::FilterUtil::GetExpression(filter, "MySQLFilterPushdown::TransformFilters");
+	auto null_filter = table_scan::FilterPushdown::TransformFilterExpression(config, "NULL", expr);
+	if (null_filter.empty()) {
+		return string();
+	}
+	auto quoted_name = query::QueryWriter::WriteQuotedAndEscaped(config.identifier_config, column_name);
+	auto null_date = MySQLTypes::WriteNullDateCondition(type_config, quoted_name);
+	return "((" + column_filter + " AND NOT " + null_date + ") OR (" + null_date + " AND " + null_filter + "))";
+}
+
+string MySQLFilterPushdown::TransformFilters(ClientContext &context, const vector<column_t> &column_ids,
+                                             optional_ptr<TableFilterSet> filters, const vector<string> &names,
+                                             const vector<LogicalType> &types) {
 	using namespace dbconnector::table_scan;
 
 	if (!filters || !filters->HasFilters()) {
@@ -114,6 +135,7 @@ string MySQLFilterPushdown::TransformFilters(const vector<column_t> &column_ids,
 	}
 
 	auto pushdown_config = CreatePushdownConfig();
+	MySQLTypeConfig type_config(context);
 
 	string result;
 	for (auto &entry : *filters) {
@@ -121,6 +143,9 @@ string MySQLFilterPushdown::TransformFilters(const vector<column_t> &column_ids,
 		auto column_name = names[col_id];
 		auto &filter = entry.Filter();
 		auto new_filter = FilterPushdown::TransformFilter(pushdown_config, column_name, filter, col_id);
+		if (!new_filter.empty() && !IsVirtualColumn(col_id) && MySQLTypes::IsDateTimeType(types[col_id])) {
+			new_filter = WriteDateTimeFilter(pushdown_config, type_config, column_name, filter, new_filter);
+		}
 		if (new_filter.empty()) {
 			if (FilterUtil::IsInternalFilter(filter)) {
 				continue;

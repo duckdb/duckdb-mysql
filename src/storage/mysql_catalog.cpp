@@ -595,7 +595,7 @@ unique_ptr<TableRef> MySQLCatalog::RemoteExecute(ClientContext &context, unique_
 	}
 	// serialize the query node into MySQL-compatible SQL (identifier quoting, type / function
 	// remapping, explicit NULL ordering, ...)
-	vector<string> statements = MySQLSQLWriter::ToStatements(context, capabilities.GetVersion(), *node);
+	vector<string> statements = MySQLSQLWriter::ToStatements(context, capabilities.GetVersion(), *this, *node);
 	vector<unique_ptr<ParsedExpression>> extra_args;
 	extra_args.push_back(MySQLModifiesDatabaseArg(MySQLIsDML(*node)));
 	return RemoteExecuteInternal(context, std::move(statements), std::move(extra_args));
