@@ -255,7 +255,7 @@ void SetMySQLOption(MYSQL *mysql, enum mysql_option option, const string &value)
 	}
 }
 
-static void SetSSLOptions(MYSQL *mysql, MySQLConnectionParameters &config) {
+static void SetSSLOptions(MYSQL *mysql, const MySQLConnectionParameters &config) {
 	// translate libmysql's ssl_mode option into libmariadb
 	my_bool my_false = 0;
 	my_bool my_true = 1;
@@ -287,23 +287,26 @@ static void SetSSLOptions(MYSQL *mysql, MySQLConnectionParameters &config) {
 	SetMySQLOption(mysql, MYSQL_OPT_SSL_KEY, config.ssl_key);
 }
 
-MYSQL *MySQLUtils::Connect(const string &dsn, const string &attach_path) {
+MYSQL *MySQLUtils::InitHandle(const MySQLConnectionParameters &config) {
 	MYSQL *mysql = CallMySQLInit();
 	if (!mysql) {
 		throw IOException("Failure in mysql_init");
 	}
-	MYSQL *result;
-
-	MySQLConnectionParameters config;
-	unordered_set<string> unused;
-	std::tie(config, unused) = ParseConnectionParameters(dsn);
-
 	SetSSLOptions(mysql, config);
-
 	if (config.connect_timeout > 0) {
 		unsigned int timeout = config.connect_timeout;
 		mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
 	}
+	return mysql;
+}
+
+MYSQL *MySQLUtils::Connect(const string &dsn, const string &attach_path) {
+	MySQLConnectionParameters config;
+	unordered_set<string> unused;
+	std::tie(config, unused) = ParseConnectionParameters(dsn);
+
+	MYSQL *mysql = InitHandle(config);
+	MYSQL *result;
 
 	// get connection options
 	const char *host = config.host.empty() ? nullptr : config.host.c_str();
@@ -317,13 +320,11 @@ MYSQL *MySQLUtils::Connect(const string &dsn, const string &attach_path) {
 		string attempted_host = host ? host : "nullptr (default)";
 
 		if (config.host.empty() || config.host == "localhost") {
-			// options were partially cleared after the connection failure above
-			// and need to be re-applied
-			SetSSLOptions(mysql, config);
-			if (config.connect_timeout > 0) {
-				unsigned int timeout = config.connect_timeout;
-				mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
-			}
+			// a handle is not reusable after a failed mysql_real_connect: libmariadb frees its options
+			// and re-allocates options.extension zero-filled (since 3.4.11 this sets max_columns to 0,
+			// so every result set is rejected), use a fresh handle for the retry
+			mysql_close(mysql);
+			mysql = InitHandle(config);
 			// re-try to establish connection specifying IP address to avoid using unix sockets
 			result = CallMySQLRealConnect(mysql, "127.0.0.1", user, passwd, db, config.port, unix_socket,
 			                              config.client_flag);

@@ -1,5 +1,5 @@
 diff --git a/libmariadb/ma_client_plugin.c.in b/libmariadb/ma_client_plugin.c.in
-index de9fa99..2513fc8 100644
+index 5c0741d..2513fc8 100644
 --- a/libmariadb/ma_client_plugin.c.in
 +++ b/libmariadb/ma_client_plugin.c.in
 @@ -42,9 +42,6 @@
@@ -45,7 +45,7 @@ index de9fa99..2513fc8 100644
 -  if (ma_check_env_str(s))
 -    return;
 -
--  free_env= strdup(s);
+-  free_env= strdup(s); // @infer-ignore NULLPTR_DEREFERENCE
 -  plugs= s= free_env;
 -
 -  if (!free_env)

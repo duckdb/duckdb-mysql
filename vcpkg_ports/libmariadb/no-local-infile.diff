@@ -234,10 +234,10 @@ index c59285e..c36e63c 100644
  /* }}} */
 -
 diff --git a/libmariadb/mariadb_lib.c b/libmariadb/mariadb_lib.c
-index 471ed96..a3411f9 100644
+index c3b0cc5..e2815dd 100644
 --- a/libmariadb/mariadb_lib.c
 +++ b/libmariadb/mariadb_lib.c
-@@ -1373,10 +1373,9 @@ mysql_init(MYSQL *mysql)
+@@ -1458,10 +1458,9 @@ mysql_init(MYSQL *mysql)
    strcpy(mysql->net.sqlstate, "00000");
    mysql->net.last_error[0]= mysql->net.last_errno= mysql->net.extension->extended_errno= 0;
  
@@ -249,9 +249,9 @@ index 471ed96..a3411f9 100644
 +  mysql->options.client_flag&= ~CLIENT_LOCAL_FILES;
 +  mysql->extension->auto_local_infile= WAIT_FOR_QUERY;
    mysql->options.reconnect= 0;
-   return mysql;
- error:
-@@ -3501,15 +3500,8 @@ mysql_optionsv(MYSQL *mysql,enum mysql_option option, ...)
+   mysql->options.extension->max_columns= MAX_RESULT_COLUMNS;
+   FIX_SSL_VERIFY_SERVER_CERT(&mysql->options);
+@@ -3655,14 +3654,8 @@ mysql_optionsv(MYSQL *mysql,enum mysql_option option, ...)
      mysql->options.named_pipe=1;		/* Force named pipe */
      break;
    case MYSQL_OPT_LOCAL_INFILE:			/* Allow LOAD DATA LOCAL ?*/
@@ -260,7 +260,6 @@ index 471ed96..a3411f9 100644
 -    else
 -      mysql->options.client_flag&= ~CLIENT_LOCAL_FILES;
 -    if (arg1) {
--      CHECK_OPT_EXTENSION_SET(&mysql->options);
 -      mysql->extension->auto_local_infile= *(uint*)arg1 == LOCAL_INFILE_MODE_AUTO
 -                                           ? WAIT_FOR_QUERY : ALWAYS_ACCEPT;
 -    }
@@ -268,12 +267,12 @@ index 471ed96..a3411f9 100644
 +    mysql->options.client_flag&= ~CLIENT_LOCAL_FILES;
      break;
    case MYSQL_INIT_COMMAND:
-     options_add_initcommand(&mysql->options, (char *)arg1);
+     if (options_add_initcommand(&mysql->options, (char *)arg1))
 diff --git a/plugins/auth/my_auth.c b/plugins/auth/my_auth.c
-index 0684eec..5552c58 100644
+index 34fdf72..b5beb72 100644
 --- a/plugins/auth/my_auth.c
 +++ b/plugins/auth/my_auth.c
-@@ -289,6 +289,8 @@ static int send_client_reply_packet(MCPVIO_EXT *mpvio,
+@@ -306,6 +306,8 @@ static int send_client_reply_packet(MCPVIO_EXT *mpvio,
  
    mysql->client_flag|= mysql->options.client_flag;
    mysql->client_flag|= CLIENT_CAPABILITIES;
