@@ -81,7 +81,8 @@ static unique_ptr<GlobalTableFunctionState> MySQLInitGlobalState(ClientContext &
 
 	auto attached_catalog = MySQLCatalog::Lookup(context, bind_data.table_name.Catalog());
 	MySQLFilterPushdown pushdown(std::move(attached_catalog));
-	string filter_string = pushdown.TransformFilters(input.column_ids, input.filters, bind_data.names);
+	string filter_string =
+	    pushdown.TransformFilters(context, input.column_ids, input.filters, bind_data.names, bind_data.types);
 
 	if (!filter_string.empty()) {
 		select += " WHERE " + filter_string;

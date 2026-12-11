@@ -48,6 +48,16 @@ public:
 	static LogicalType TypeToLogicalType(const MySQLTypeConfig &type_config, const MySQLTypeData &input);
 	static LogicalType FieldToLogicalType(const MySQLTypeConfig &type_config, MYSQL_FIELD *field);
 	static string TypeToString(const LogicalType &input);
+
+	//! Whether the values of a column of this type are read from MySQL DATE / DATETIME / TIMESTAMP values - these
+	//! can hold zero dates (and incomplete dates), which are read as NULL
+	static bool IsDateTimeType(const LogicalType &type);
+	//! A MySQL condition that is TRUE for the stored DATE / DATETIME / TIMESTAMP values that are read as NULL (see
+	//! WriteDateTime in mysql_result.cpp) and FALSE for all the other values, including NULL
+	static string WriteNullDateCondition(const MySQLTypeConfig &type_config, const string &column);
+	//! A MySQL expression that returns the DATE / DATETIME / TIMESTAMP value as it is read: the values that are
+	//! read as NULL are replaced with NULL
+	static string WriteNormalizedDate(const MySQLTypeConfig &type_config, const string &column);
 	static LogicalType ToLogicalType(optional_ptr<ParsedExpression> type_expr_ptr);
 	static LogicalType ToLogicalType(const TypeExpression &type_expr);
 };

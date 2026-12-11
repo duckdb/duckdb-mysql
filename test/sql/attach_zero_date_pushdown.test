@@ -1,0 +1,370 @@
+# name: test/sql/attach_zero_date_pushdown.test
+# description: Zero (and incomplete) dates are read as NULL, the filters and the queries pushed into MySQL must treat them as NULL too
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+# s pushes the whole queries into MySQL, s_filter only pushes the filters of the table scans
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+statement ok
+SET mysql_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s_filter (TYPE MYSQL_SCANNER)
+
+statement ok
+RESET mysql_enable_remote_pushdown
+
+# zero dates can only be inserted without the NO_ZERO_DATE / NO_ZERO_IN_DATE / strict SQL modes
+statement ok
+SET VARIABLE conn = mysql_pin_connection('s')
+
+statement ok
+CALL mysql_execute('s', 'SET SESSION sql_mode = ''''', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'DROP TABLE IF EXISTS zd_pushdown', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'CREATE TABLE zd_pushdown (id INT PRIMARY KEY, d DATE NULL, dt DATETIME NULL, ts TIMESTAMP NULL DEFAULT NULL, dnn DATE NOT NULL, KEY (d))', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'INSERT INTO zd_pushdown VALUES (1, NULL, NULL, NULL, ''2020-01-01''), (2, ''0000-00-00'', ''0000-00-00 00:00:00'', ''0000-00-00 00:00:00'', ''0000-00-00''), (3, ''2024-02-29'', ''2024-02-29 12:00:00'', ''2024-02-29 12:00:00'', ''2024-02-29'')', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'DROP TABLE IF EXISTS zd_incomplete', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'CREATE TABLE zd_incomplete (id INT PRIMARY KEY, d DATE NULL, dt DATETIME NULL)', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'INSERT INTO zd_incomplete VALUES (1, NULL, NULL), (2, ''0000-00-00'', ''0000-00-00 00:00:00''), (3, ''2024-02-00'', ''2024-02-00 10:00:00''), (4, ''2024-00-09'', ''2024-00-09 00:00:00''), (5, ''2024-02-29'', ''2024-02-29 00:00:00'')', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'DROP TABLE IF EXISTS zd_dml', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'CREATE TABLE zd_dml (id INT PRIMARY KEY, d DATE NULL, v INT)', connection=getvariable('conn'))
+
+statement ok
+CALL mysql_execute('s', 'INSERT INTO zd_dml VALUES (1, NULL, 0), (2, ''0000-00-00'', 0), (3, ''2024-02-29'', 0)', connection=getvariable('conn'))
+
+statement ok
+SELECT mysql_close_pinned_connection('s', getvariable('conn'))
+
+statement ok
+CALL mysql_clear_cache()
+
+# the queries on s are executed in MySQL
+query II
+EXPLAIN SELECT id FROM s.zd_pushdown WHERE d IS NULL
+----
+physical_plan	<REGEX>:.*MYSQL_QUERY.*
+
+query II
+EXPLAIN SELECT id FROM s_filter.zd_pushdown WHERE d IS NULL
+----
+physical_plan	<REGEX>:.*Mysql Scan.*Filters: d IS NULL.*
+
+foreach db s s_filter
+
+query IIIII
+SELECT id, d, dt, ts, dnn FROM {db}.zd_pushdown ORDER BY id
+----
+1	NULL	NULL	NULL	2020-01-01
+2	NULL	NULL	NULL	NULL
+3	2024-02-29	2024-02-29 12:00:00	2024-02-29 12:00:00	2024-02-29
+
+# IS [NOT] NULL
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d IS NULL ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d IS NOT NULL ORDER BY id
+----
+3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE dt IS NULL ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE dt IS NOT NULL ORDER BY id
+----
+3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE ts IS NULL ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE ts IS NOT NULL ORDER BY id
+----
+3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE dnn IS NULL ORDER BY id
+----
+2
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE dnn IS NOT NULL ORDER BY id
+----
+1
+3
+
+# comparisons: MySQL sorts the zero dates before all the other dates
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d < DATE '2000-01-01' ORDER BY id
+----
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d <> DATE '2024-02-29' ORDER BY id
+----
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE dt <= TIMESTAMP '2024-02-29 12:00:00' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d BETWEEN DATE '0001-01-01' AND DATE '2030-01-01' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d IN (DATE '2024-02-29', DATE '2000-01-01') ORDER BY id
+----
+3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d IS NULL OR d > DATE '2024-01-01' ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE id >= 2 AND d IS NULL ORDER BY id
+----
+2
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE d IS NOT DISTINCT FROM NULL ORDER BY id
+----
+1
+2
+
+# aggregates, expressions, grouping and ordering
+query IIIII
+SELECT count(d), count(dt), count(ts), min(d), max(dt) FROM {db}.zd_pushdown
+----
+1	1	1	2024-02-29	2024-02-29 12:00:00
+
+query II
+SELECT id, coalesce(d, DATE '1999-09-09') FROM {db}.zd_pushdown ORDER BY id
+----
+1	1999-09-09
+2	1999-09-09
+3	2024-02-29
+
+query II
+SELECT d, count(*) FROM {db}.zd_pushdown GROUP BY d ORDER BY d NULLS LAST
+----
+2024-02-29	1
+NULL	2
+
+query I
+SELECT id FROM {db}.zd_pushdown ORDER BY d DESC NULLS LAST, id
+----
+3
+1
+2
+
+# joins and subqueries
+query II
+SELECT a.id, b.id FROM {db}.zd_pushdown a JOIN {db}.zd_pushdown b ON a.d = b.d ORDER BY ALL
+----
+3	3
+
+query II
+SELECT a.id, b.id FROM {db}.zd_pushdown a LEFT JOIN {db}.zd_pushdown b ON a.d = b.d ORDER BY ALL
+----
+1	NULL
+2	NULL
+3	3
+
+query I
+SELECT id FROM {db}.zd_pushdown WHERE id IN (SELECT id FROM {db}.zd_pushdown WHERE d IS NULL) ORDER BY id
+----
+1
+2
+
+query II
+SELECT id, (SELECT count(*) FROM {db}.zd_incomplete i WHERE i.d IS NULL) FROM {db}.zd_pushdown ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query I
+SELECT count(*) FROM (SELECT d FROM {db}.zd_pushdown UNION ALL SELECT dnn FROM {db}.zd_pushdown) WHERE d IS NULL
+----
+3
+
+# aliases, schema-qualified columns and CTEs that shadow tables
+query I
+SELECT x.id FROM {db}.zd_pushdown AS x WHERE x.d IS NULL ORDER BY x.id
+----
+1
+2
+
+query I
+SELECT count(*) FROM {db}.mysqlscanner.zd_pushdown WHERE mysqlscanner.zd_pushdown.d IS NULL
+----
+2
+
+query I
+WITH zd_incomplete AS (SELECT id, d FROM {db}.zd_pushdown) SELECT count(*) FROM zd_incomplete WHERE d IS NULL
+----
+2
+
+# only the zero dates are read as NULL by default, the other incomplete dates fail to read
+query I
+SELECT id FROM {db}.zd_incomplete WHERE d IS NULL ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM {db}.zd_incomplete WHERE dt IS NULL ORDER BY id
+----
+1
+2
+
+statement error
+SELECT id, d FROM {db}.zd_incomplete WHERE d IS NOT NULL ORDER BY id
+----
+Date out of range
+
+statement ok
+SET mysql_incomplete_dates_as_nulls = true
+
+query II
+SELECT id, d FROM {db}.zd_incomplete ORDER BY id
+----
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	2024-02-29
+
+query I
+SELECT id FROM {db}.zd_incomplete WHERE d IS NULL ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM {db}.zd_incomplete WHERE d IS NOT NULL ORDER BY id
+----
+5
+
+query I
+SELECT id FROM {db}.zd_incomplete WHERE dt IS NULL ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM {db}.zd_incomplete WHERE d < DATE '2024-03-01' ORDER BY id
+----
+5
+
+query II
+SELECT count(d), count(dt) FROM {db}.zd_incomplete
+----
+1	1
+
+statement ok
+SET mysql_incomplete_dates_as_nulls = false
+
+endloop
+
+# UPDATE / DELETE are always executed in MySQL, their conditions and values must treat the zero dates as NULL too
+statement ok
+UPDATE s.zd_dml SET v = 1 WHERE d IS NULL
+
+statement ok
+UPDATE s.zd_dml SET v = v + 10 WHERE d < DATE '2030-01-01'
+
+statement ok
+UPDATE s.zd_dml AS x SET v = v + 100 WHERE coalesce(x.d, DATE '1900-01-01') = DATE '1900-01-01'
+
+query II
+SELECT id, v FROM s.zd_dml ORDER BY id
+----
+1	101
+2	101
+3	10
+
+statement ok
+UPDATE s.zd_dml SET v = year(coalesce(d, DATE '1999-01-01'))
+
+query II
+SELECT id, v FROM s.zd_dml ORDER BY id
+----
+1	1999
+2	1999
+3	2024
+
+statement ok
+UPDATE s.zd_dml SET v = 0 WHERE id IN (SELECT id FROM s.zd_pushdown WHERE zd_pushdown.d IS NULL)
+
+query II
+SELECT id, v FROM s.zd_dml ORDER BY id
+----
+1	0
+2	0
+3	2024
+
+statement ok
+DELETE FROM s.zd_dml WHERE d IS NOT NULL
+
+query I
+SELECT id FROM s.zd_dml ORDER BY id
+----
+1
+2
+
+statement ok
+DELETE FROM s.zd_dml WHERE d IS NULL
+
+query I
+SELECT count(*) FROM s.zd_dml
+----
+0
+
+statement ok
+DROP TABLE s.zd_pushdown
+
+statement ok
+DROP TABLE s.zd_incomplete
+
+statement ok
+DROP TABLE s.zd_dml

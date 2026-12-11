@@ -283,6 +283,37 @@ string MySQLTypes::TypeToString(const LogicalType &input) {
 	}
 }
 
+bool MySQLTypes::IsDateTimeType(const LogicalType &type) {
+	// MySQL DATE values are read as DATE, DATETIME and TIMESTAMP values as TIMESTAMP
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+string MySQLTypes::WriteNullDateCondition(const MySQLTypeConfig &type_config, const string &column) {
+	// the conditions do not compare against date literals: how MySQL converts and compares invalid date literals
+	// depends on the sql_mode. NULL values are excluded with IS TRUE rather than with "column IS NOT NULL": in the
+	// WHERE clause, MySQL / MariaDB treat "column IS [NOT] NULL" on a NOT NULL date column as a check for the zero
+	// date (for ODBC compatibility) and rewrite the expressions around it.
+	string condition;
+	if (type_config.incomplete_dates_as_nulls) {
+		// a zero month or day, this includes the zero dates
+		condition = "MONTH(" + column + ") = 0 OR DAYOFMONTH(" + column + ") = 0";
+	} else {
+		// the numeric value (YYYYMMDD[hhmmss[.ffffff]]) of a zero date / datetime is 0
+		condition = column + " + 0 = 0";
+	}
+	return "((" + condition + ") IS TRUE)";
+}
+
+string MySQLTypes::WriteNormalizedDate(const MySQLTypeConfig &type_config, const string &column) {
+	return "IF(" + WriteNullDateCondition(type_config, column) + ", NULL, " + column + ")";
+}
+
 LogicalType MySQLTypes::ToLogicalType(optional_ptr<ParsedExpression> type_expr_ptr) {
 	if (!type_expr_ptr) {
 		throw InvalidInputException("MySQLTypes::ToLogicalType: null type expression specified");
