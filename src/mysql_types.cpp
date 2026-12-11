@@ -8,6 +8,9 @@
 
 namespace duckdb {
 
+//! Number of the "binary" character set (identical in MySQL and MariaDB)
+static constexpr unsigned int MYSQL_BINARY_CHARSET_NUMBER = 63;
+
 static bool GetBoolOption(ClientContext &context, const std::string &opt_name) {
 	Value val;
 	if (context.TryGetCurrentSetting(Identifier(opt_name), val)) {
@@ -192,7 +195,9 @@ LogicalType MySQLTypes::FieldToLogicalType(const MySQLTypeConfig &type_config, M
 	case MYSQL_TYPE_BLOB:
 	case MYSQL_TYPE_STRING:
 	case MYSQL_TYPE_VAR_STRING:
-		if (field->flags & BINARY_FLAG) {
+		// BINARY_FLAG is also set for text in a binary collation (e.g. utf8mb4_bin) - only
+		// the binary character set marks binary strings
+		if (field->charsetnr == MYSQL_BINARY_CHARSET_NUMBER) {
 			type_data.type_name = "blob";
 		} else {
 			type_data.type_name = "varchar";

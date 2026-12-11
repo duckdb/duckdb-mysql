@@ -118,6 +118,16 @@ c\x00\x00\x00	c\x00\x00	c\x00\x00
 \x80\x00\x00\x00	\x80	\x80
 NULL	NULL	NULL
 
+# text in a binary collation is VARCHAR - only strings in the binary character set are BLOBs
+query IIII
+SELECT typeof(COLUMNS(*)) FROM mysql_query('simple', 'SELECT
+  ''x'' COLLATE utf8mb4_bin AS text_bin,
+  CAST(''x'' AS CHAR(10)) COLLATE utf8mb4_bin AS char_bin,
+  CONVERT(''x'' USING binary) AS binary_str,
+  CAST(''x'' AS BINARY(10)) AS binary_cast')
+----
+VARCHAR	VARCHAR	BLOB	BLOB
+
 query I
 FROM mysql_query('simple', 'SELECT * FROM enum_tbl')
 ----

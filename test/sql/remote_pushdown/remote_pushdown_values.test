@@ -87,5 +87,35 @@ SELECT a, b FROM s.pv ORDER BY a
 1	1
 2	2
 
+# the SET column is qualified with the target table - both tables have a column "b"
+query II
+explain UPDATE s.pv SET b = v.b FROM (SELECT col0 AS a, col1 AS b FROM (VALUES (1, 5), (2, 6))) v WHERE s.pv.a = v.a
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+statement ok
+UPDATE s.pv SET b = v.b FROM (SELECT col0 AS a, col1 AS b FROM (VALUES (1, 5), (2, 6))) v WHERE s.pv.a = v.a
+
+query II
+SELECT a, b FROM s.pv ORDER BY a
+----
+1	5
+2	6
+
+# string columns of a pushed down VALUES list are VARCHAR (the literals carry a binary collation)
+query II
+explain SELECT pv.a, v.col1 FROM s.pv JOIN (VALUES (1, 'x'), (2, 'yy')) v ON pv.a = v.col0
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+statement ok
+CREATE TEMPORARY TABLE values_result AS SELECT pv.a, v.col1 FROM s.pv JOIN (VALUES (1, 'x'), (2, 'yy')) v ON pv.a = v.col0
+
+query IIT
+SELECT a, col1, typeof(col1) FROM values_result ORDER BY a
+----
+1	x	VARCHAR
+2	yy	VARCHAR
+
 statement ok
 DROP TABLE s.pv
