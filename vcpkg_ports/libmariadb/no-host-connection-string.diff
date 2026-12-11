@@ -1,19 +1,19 @@
 diff --git a/libmariadb/mariadb_lib.c b/libmariadb/mariadb_lib.c
-index 471ed96..39d3be9 100644
+index e2815dd..4ab0a3d 100644
 --- a/libmariadb/mariadb_lib.c
 +++ b/libmariadb/mariadb_lib.c
-@@ -1507,10 +1507,6 @@ mysql_real_connect(MYSQL *mysql, const char *host, const char *user,
+@@ -1594,10 +1594,6 @@ mysql_real_connect(MYSQL *mysql, const char *host, const char *user,
  		   const char *passwd, const char *db,
  		   uint port, const char *unix_socket,unsigned long client_flag)
  {
--  char *end= NULL;
+-  const char *end= NULL;
 -  char *connection_handler= (mysql->options.extension) ?
 -                            mysql->options.extension->connection_handler : 0;
 -
    if (!mysql->options.extension || !mysql->options.extension->tls_verification_callback)
      mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, ma_pvio_tls_verify_server_cert);
  
-@@ -1531,54 +1527,11 @@ mysql_real_connect(MYSQL *mysql, const char *host, const char *user,
+@@ -1618,58 +1614,11 @@ mysql_real_connect(MYSQL *mysql, const char *host, const char *user,
  
    reset_tls_error(mysql);
  
@@ -50,7 +50,11 @@ index 471ed96..39d3be9 100644
 -    }
 -
 -    /* save URL for reconnect */
--    OPT_SET_EXTENDED_VALUE_STR(&mysql->options, url, host);
+-    if (opt_set_value_str((void **)&mysql->options.extension->url, host))
+-    {
+-      SET_CLIENT_ERROR(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
+-      return NULL;
+-    }
 -
 -    mysql->extension->conn_hdlr->plugin= plugin;
 -

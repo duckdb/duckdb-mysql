@@ -1,8 +1,8 @@
 diff --git a/libmariadb/CMakeLists.txt b/libmariadb/CMakeLists.txt
-index bbad89a..71662d3 100644
+index 2fe3424..b1e8020 100644
 --- a/libmariadb/CMakeLists.txt
 +++ b/libmariadb/CMakeLists.txt
-@@ -547,3 +547,22 @@ IF(0)
+@@ -509,3 +509,22 @@ IF(0)
             CONFIGURATIONS Debug RelWithDebInfo
             COMPONENT Development)
  ENDIF()

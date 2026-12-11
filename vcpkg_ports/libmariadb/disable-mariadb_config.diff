@@ -1,8 +1,8 @@
 diff --git a/mariadb_config/CMakeLists.txt b/mariadb_config/CMakeLists.txt
-index 0a32343..4cb0ba9 100644
+index e1edbc9..05f8fac 100644
 --- a/mariadb_config/CMakeLists.txt
 +++ b/mariadb_config/CMakeLists.txt
-@@ -58,9 +58,7 @@ ENDIF()
+@@ -74,9 +74,7 @@ ENDIF()
  
  # Installation
  #

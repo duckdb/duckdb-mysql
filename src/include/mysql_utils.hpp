@@ -83,6 +83,8 @@ private:
 	static bool real_connect_succeeded_at_least_once;
 
 	static MYSQL *CallMySQLInit();
+	//! mysql_init and set the options from the config on the new handle
+	static MYSQL *InitHandle(const MySQLConnectionParameters &config);
 	static MYSQL *CallMySQLRealConnect(MYSQL *mysql, const char *host, const char *user, const char *passwd,
 	                                   const char *db, unsigned int port, const char *unix_socket,
 	                                   unsigned long clientflag);

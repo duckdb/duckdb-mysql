@@ -1,0 +1,29 @@
+# name: test/sql/attach_localhost_retry.test
+# description: The connection retry with 127.0.0.1 after a failed unix socket connection to localhost must produce a usable connection
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner socket=/nonexistent/mysql.sock' AS s (TYPE MYSQL_SCANNER)
+
+query I
+SELECT * FROM mysql_query('s', 'SELECT 42')
+----
+42
+
+statement ok
+CREATE OR REPLACE TABLE s.localhost_retry_tbl(i INTEGER)
+
+statement ok
+INSERT INTO s.localhost_retry_tbl VALUES (1), (2)
+
+query I
+SELECT SUM(i) FROM s.localhost_retry_tbl
+----
+3
+
+statement ok
+DROP TABLE s.localhost_retry_tbl

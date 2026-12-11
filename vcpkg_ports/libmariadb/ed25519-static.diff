@@ -1,5 +1,5 @@
 diff --git a/plugins/auth/CMakeLists.txt b/plugins/auth/CMakeLists.txt
-index dad4d9b..f921f71 100644
+index bee0e0c..9bcd431 100644
 --- a/plugins/auth/CMakeLists.txt
 +++ b/plugins/auth/CMakeLists.txt
 @@ -77,8 +77,9 @@ IF(CRYPTO_PLUGIN)
