@@ -560,7 +560,7 @@ static void MySQLPinConnection(DataChunk &args, ExpressionState &state, Vector &
 	auto catalog_name_strt = UnifiedVectorFormat::GetData<string_t>(catalog_name_data)[0];
 	string catalog_name(catalog_name_strt.GetData(), catalog_name_strt.GetSize());
 
-	auto &catalog = GetCatalogByName(state.GetContext(), catalog_name);
+	auto &catalog = GetCatalogByName(state.GetClientContext(), catalog_name);
 	auto &pool = catalog.GetConnectionPool();
 
 	auto conn = pool.ForceAcquire();
@@ -593,7 +593,7 @@ static void MySQLClosePinnedConnection(DataChunk &args, ExpressionState &state, 
 	}
 	auto conn_id = UnifiedVectorFormat::GetData<uint64_t>(conn_id_data)[0];
 
-	auto &catalog = GetCatalogByName(state.GetContext(), catalog_name);
+	auto &catalog = GetCatalogByName(state.GetClientContext(), catalog_name);
 	{ auto conn = catalog.GetConnectionPool().UnpinConnection(conn_id); }
 
 	auto &result_validity = FlatVector::ValidityMutable(result);
