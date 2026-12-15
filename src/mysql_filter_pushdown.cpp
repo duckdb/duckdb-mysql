@@ -191,7 +191,7 @@ string MySQLFilterPushdown::TransformFilters(ClientContext &context, const vecto
 	MySQLTypeConfig type_config(context);
 
 	string result;
-	for (auto &entry : *filters) {
+	for (auto &entry : filters->ColumnFilters()) {
 		column_t col_id = column_ids[entry.GetIndex()];
 		auto column_name = names[col_id];
 		auto &filter = entry.Filter();
