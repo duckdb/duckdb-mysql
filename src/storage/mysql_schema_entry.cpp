@@ -166,11 +166,6 @@ optional_ptr<CatalogEntry> MySQLSchemaEntry::CreatePragmaFunction(CatalogTransac
 	throw BinderException("MySQL databases do not support creating pragma functions");
 }
 
-optional_ptr<CatalogEntry> MySQLSchemaEntry::CreateCollation(CatalogTransaction transaction,
-                                                             CreateCollationInfo &info) {
-	throw BinderException("MySQL databases do not support creating collations");
-}
-
 void MySQLSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
 	if (info.type != AlterType::ALTER_TABLE) {
 		throw BinderException("Only altering tables is supported for now");
