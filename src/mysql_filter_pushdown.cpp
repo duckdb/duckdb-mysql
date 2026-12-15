@@ -1,4 +1,5 @@
 #include "mysql_filter_pushdown.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/enum_util.hpp"
@@ -89,6 +90,9 @@ static Identifier GetCatalogName(const LogicalGet &get) {
 }
 
 bool MySQLFilterPushdown::CanPushExpressionDown(ClientContext &ctx, const LogicalGet &get, Expression &expr) {
+	if (!get.GetExpressionColumn(expr).IsValid()) {
+		return false;
+	}
 	using namespace dbconnector;
 
 	auto catalog_name = GetCatalogName(get);
