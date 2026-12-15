@@ -104,7 +104,7 @@ static void MySQLScan(ClientContext &context, TableFunctionInput &data, DataChun
 		auto attached_table = MySQLTableEntry::Lookup(context, bdata.table_name);
 		MySQLTableEntry &table_entry = attached_table.Get<MySQLTableEntry>();
 		auto &transaction = MySQLTransaction::Get(context, table_entry.ParentCatalog());
-		auto &con = transaction.GetConnection();
+		auto &con = transaction.GetConnection(context);
 		gstate.result = con.Query(context, gstate.scan_query, bdata.optimizer_streaming);
 		gstate.exec_state = MySQLQueryExecState::EXECUTED;
 	}
@@ -343,7 +343,7 @@ static unique_ptr<FunctionData> MySQLQueryBind(ClientContext &context, TableFunc
 			prepare_connection_id = pinned_connection.Id();
 		} else {
 			MySQLTransaction &transaction = MySQLTransaction::Get(context, catalog);
-			MySQLConnection &conn = transaction.GetConnection();
+			MySQLConnection &conn = transaction.GetConnection(context);
 			conn_ptr = &conn;
 			prepare_connection_id = transaction.GetConnectionId();
 			tran_restrict_dml = transaction.GetAccessMode() == AccessMode::READ_ONLY;
@@ -478,7 +478,7 @@ static void MySQLQueryScan(ClientContext &context, TableFunctionInput &data, Dat
 			auto attached_catalog = MySQLCatalog::Lookup(context, bdata.catalog_name);
 			MySQLCatalog &catalog = attached_catalog.Get<MySQLCatalog>();
 			auto &transaction = MySQLTransaction::Get(context, catalog);
-			MySQLConnection &conn = transaction.GetConnection();
+			MySQLConnection &conn = transaction.GetConnection(context);
 			conn_ptr = &conn;
 			current_connection_id = transaction.GetConnectionId();
 		}

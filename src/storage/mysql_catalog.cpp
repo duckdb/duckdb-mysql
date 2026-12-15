@@ -474,19 +474,19 @@ optional_ptr<CatalogEntry> MySQLCatalog::CreateSchema(CatalogTransaction transac
 		try_drop.SetName(info.GetQualifiedName().Schema());
 		try_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
 		try_drop.cascade = false;
-		schemas.DropEntry(mysql_transaction, try_drop);
+		schemas.DropEntry(transaction.GetContext(), mysql_transaction, try_drop);
 	}
-	return schemas.CreateSchema(mysql_transaction, info);
+	return schemas.CreateSchema(transaction.GetContext(), mysql_transaction, info);
 }
 
 void MySQLCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto &mysql_transaction = MySQLTransaction::Get(context, *this);
-	return schemas.DropEntry(mysql_transaction, info);
+	return schemas.DropEntry(context, mysql_transaction, info);
 }
 
 void MySQLCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
 	auto &mysql_transaction = MySQLTransaction::Get(context, *this);
-	schemas.Scan(mysql_transaction, [&](CatalogEntry &schema) { callback(schema.Cast<MySQLSchemaEntry>()); });
+	schemas.Scan(context, mysql_transaction, [&](CatalogEntry &schema) { callback(schema.Cast<MySQLSchemaEntry>()); });
 }
 
 optional_ptr<SchemaCatalogEntry> MySQLCatalog::LookupSchema(CatalogTransaction transaction,
@@ -501,7 +501,7 @@ optional_ptr<SchemaCatalogEntry> MySQLCatalog::LookupSchema(CatalogTransaction t
 		schema_name = default_schema;
 	}
 	auto &mysql_transaction = MySQLTransaction::Get(transaction.GetContext(), *this);
-	auto entry = schemas.GetEntry(mysql_transaction, schema_name);
+	auto entry = schemas.GetEntry(transaction.GetContext(), mysql_transaction, schema_name);
 	if (!entry && if_not_found != OnEntryNotFound::RETURN_NULL) {
 		throw BinderException("Schema with name \"%s\" not found", schema_name);
 	}
@@ -553,7 +553,7 @@ FROM information_schema.tables
 WHERE table_schema = ${SCHEMA_NAME};
 )",
 	                                 "${SCHEMA_NAME}", MySQLUtils::WriteLiteral(default_schema));
-	auto result = postgres_transaction.GetConnection().Query(context, query);
+	auto result = postgres_transaction.GetConnection(context).Query(context, query);
 	DatabaseSize size;
 	size.free_blocks = 0;
 	size.total_blocks = 0;
@@ -618,7 +618,7 @@ uint64_t MySQLCatalog::GetConnectSessionConnection(ClientContext &context) {
 		try {
 			auto &conn = connection.GetConnection();
 			// the session is not run in a MySQLTransaction, which initializes the connections it acquires
-			conn.Initialize(client, MySQLTransaction::GetConnectionInitOptions(client));
+			conn.Initialize(client, MySQLTransaction::GetConnectionInitOptions(client.GetContext()));
 			if (access_mode == AccessMode::READ_ONLY) {
 				// the statements of the session used to run in read-only transactions - keep the transactions of
 				// the session read-only, including the autocommit statements (resetting the connection, when it is
