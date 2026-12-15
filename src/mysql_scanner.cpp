@@ -167,7 +167,7 @@ static InsertionOrderPreservingMap<string> MySQLScanToString(TableFunctionToStri
 	return result;
 }
 
-static void MySQLScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data_p,
+static void MySQLScanSerialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data_p,
                                const BoundTableFunction &function) {
 	throw NotImplementedException("MySQLScanSerialize");
 }

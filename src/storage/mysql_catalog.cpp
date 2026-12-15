@@ -521,10 +521,10 @@ void MySQLCatalog::MaterializeMySQLScans(PhysicalOperator &op) {
 		auto &table_scan = op.Cast<PhysicalTableScan>();
 		auto &function_name = table_scan.function.GetName().GetIdentifierName();
 		if (MySQLCatalog::IsMySQLScan(function_name)) {
-			auto &bind_data = table_scan.bind_data->Cast<MySQLBindData>();
+			auto &bind_data = table_scan.bind_data.write().Cast<MySQLBindData>();
 			bind_data.optimizer_streaming = MySQLResultStreaming::FORCE_MATERIALIZATION;
 		} else if (MySQLCatalog::IsMySQLQuery(function_name)) {
-			auto &bind_data = table_scan.bind_data->Cast<MySQLQueryBindData>();
+			auto &bind_data = table_scan.bind_data.write().Cast<MySQLQueryBindData>();
 			bind_data.optimizer_streaming = MySQLResultStreaming::FORCE_MATERIALIZATION;
 		}
 	}
