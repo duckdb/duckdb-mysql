@@ -1415,7 +1415,9 @@ vector<string> MySQLSQLWriter::WriteCreateTableStatement(const CreateTableInfo &
 	case OnCreateConflict::ERROR_ON_CONFLICT:
 		break;
 	case OnCreateConflict::IGNORE_ON_CONFLICT:
+		// an existing table must be left as it is
 		result += "IF NOT EXISTS ";
+		break;
 	case OnCreateConflict::REPLACE_ON_CONFLICT: {
 		string drop = "DROP TABLE IF EXISTS ";
 		drop += qualified_name;

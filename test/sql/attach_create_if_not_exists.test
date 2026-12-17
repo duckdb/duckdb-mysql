@@ -1,0 +1,146 @@
+# name: test/sql/attach_create_if_not_exists.test
+# description: CREATE TABLE IF NOT EXISTS must leave an existing table as it is
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+# the setting is read on ATTACH: with remote pushdown (default) the statement is written by MySQLSQLWriter,
+# without it the statement goes through the catalog
+
+foreach remote_pushdown true false
+
+statement ok
+SET mysql_enable_remote_pushdown = {remote_pushdown}
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+statement ok
+DROP TABLE IF EXISTS s.create_if_not_exists_test
+
+# the table does not exist - it is created
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.create_if_not_exists_test(x INTEGER)
+
+statement ok
+INSERT INTO s.create_if_not_exists_test VALUES (1), (2)
+
+# the table exists - it is not dropped and re-created
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.create_if_not_exists_test(x INTEGER)
+
+query I
+SELECT x FROM s.create_if_not_exists_test ORDER BY x
+----
+1
+2
+
+# check the table in MySQL too, not only through the catalog
+
+query I
+SELECT * FROM mysql_query('s', 'SELECT COUNT(*) FROM create_if_not_exists_test')
+----
+2
+
+# the same on a table that was not read before
+
+statement ok
+CALL mysql_clear_cache()
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.create_if_not_exists_test(x INTEGER)
+
+query I
+SELECT x FROM s.create_if_not_exists_test ORDER BY x
+----
+1
+2
+
+# the same in an explicit transaction
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.create_if_not_exists_test(x INTEGER)
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s.create_if_not_exists_test ORDER BY x
+----
+1
+2
+
+# a different table definition does not change the existing table either
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.create_if_not_exists_test(y VARCHAR, z VARCHAR)
+
+query I
+SELECT * FROM s.create_if_not_exists_test ORDER BY x
+----
+1
+2
+
+# the same for CREATE TABLE AS
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.create_if_not_exists_test AS SELECT 42 AS x
+
+query I
+SELECT x FROM s.create_if_not_exists_test ORDER BY x
+----
+1
+2
+
+# without IF NOT EXISTS the existing table is an error
+
+statement error
+CREATE TABLE s.create_if_not_exists_test(x INTEGER)
+----
+already exists
+
+query I
+SELECT * FROM mysql_query('s', 'SELECT COUNT(*) FROM create_if_not_exists_test')
+----
+2
+
+# OR REPLACE does drop the existing table
+
+statement ok
+CREATE OR REPLACE TABLE s.create_if_not_exists_test(x INTEGER)
+
+query I
+SELECT * FROM mysql_query('s', 'SELECT COUNT(*) FROM create_if_not_exists_test')
+----
+0
+
+statement ok
+DROP TABLE s.create_if_not_exists_test
+
+statement ok
+DETACH s
+
+endloop
+
+# with the default settings the statement is pushed down
+
+statement ok
+RESET mysql_enable_remote_pushdown
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+query II
+EXPLAIN CREATE TABLE IF NOT EXISTS s.create_if_not_exists_test(x INTEGER)
+----
+physical_plan	<REGEX>:.*Function: MYSQL_QUERY.*
+
+statement ok
+DETACH s
