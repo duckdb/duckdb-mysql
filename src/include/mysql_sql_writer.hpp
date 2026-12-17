@@ -49,6 +49,8 @@ class CommonTableExpressionMap;
 //! * ORDER BY entries get an explicit NULL ordering key (MySQL sorts NULLs first when
 //!   ascending, DuckDB defaults to NULLS LAST)
 //! * unnamed derived tables get a generated alias (required by MySQL)
+//! * the literals a FLOAT column is compared with in a WHERE / ON clause are written as the FLOAT values DuckDB
+//!   casts them to (MySQL compares a FLOAT column with a DECIMAL / integer / string literal as DOUBLE values)
 //! * zero (and, optionally, incomplete) dates are read as NULL, so the tables with DATE / DATETIME / TIMESTAMP
 //!   columns are replaced with derived tables that return these values as NULL, and the references to such
 //!   columns of the UPDATE / DELETE target table (which cannot be a derived table) are replaced likewise
@@ -91,6 +93,11 @@ private:
 	                             const case_insensitive_set_t &date_columns);
 	string WriteDMLWhereClause(const ParsedExpression &condition);
 	void SetDMLTarget(const TableRef &target);
+	void AddToTableScope(const TableRef &ref);
+	bool IsFloatColumn(const ParsedExpression &expr);
+	bool TryGetLiteral(const ParsedExpression &expr, Value &result);
+	bool TryWriteFloatLiterals(ExpressionType comparison_type, const ParsedExpression &column,
+	                           const vector<reference<const ParsedExpression>> &literals, vector<string> &result);
 
 	string WriteExpression(const ParsedExpression &expr);
 	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ");
@@ -132,6 +139,15 @@ private:
 	case_insensitive_map_t<idx_t> cte_names;
 	//! The nesting level of the query node that is being written
 	idx_t query_depth = 0;
+	//! The tables of the FROM clause, set while the ON and WHERE clauses of the query node are written: there the
+	//! column references are resolved against these tables first (not against the aliases of the select list)
+	struct TableScope {
+		//! The columns of the base tables by the binding name of the table, with whether the column is a FLOAT
+		case_insensitive_map_t<case_insensitive_map_t<bool>> tables;
+		//! Whether there are tables with unknown columns (subqueries, CTEs, ...), an unqualified column reference
+		//! may refer to them
+		bool has_unknown_tables = false;
+	} table_scope;
 	//! The UPDATE / DELETE target table, the references to its date columns are normalized
 	struct DMLTarget {
 		bool active = false;
