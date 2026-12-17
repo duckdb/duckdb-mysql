@@ -3,6 +3,9 @@
 #include "duckdb.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 
 #include "dbconnector/query/query_writer.hpp"
@@ -105,6 +108,56 @@ dbconnector::table_scan::FilterPushdown::Config MySQLFilterPushdown::CreatePushd
 	                                                version.GetBinaryCollation(), WriteDistinctFrom, GetConstantRange);
 }
 
+//! Replace the FLOAT constants of the filter with DOUBLE constants that hold the same value
+static void WidenFloatConstants(Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT: {
+		auto &constant = expr.Cast<BoundConstantExpression>();
+		auto &value = constant.GetValue();
+		if (value.type().id() == LogicalTypeId::FLOAT && !value.IsNull()) {
+			constant.SetValue(Value::DOUBLE(FloatValue::Get(value)));
+		}
+		return;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		// the optional filters keep the filter that is pushed down in their bind data
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto &function_name = func.Function().GetName();
+		if (func.BindInfo() && function_name == OptionalFilterScalarFun::NAME) {
+			auto &data = func.BindInfoMutable()->Cast<OptionalFilterFunctionData>();
+			if (data.child_filter_expr) {
+				WidenFloatConstants(*data.child_filter_expr);
+			}
+		} else if (func.BindInfo() && function_name == SelectivityOptionalFilterScalarFun::NAME) {
+			auto &data = func.BindInfoMutable()->Cast<SelectivityOptionalFilterFunctionData>();
+			if (data.child_filter_expr) {
+				WidenFloatConstants(*data.child_filter_expr);
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [](Expression &child) { WidenFloatConstants(child); });
+}
+
+//! MySQL has no FLOAT literals: a FLOAT constant that is written with the digits DuckDB prints it with ("0.1") is
+//! read as a DECIMAL value, and the FLOAT column is compared with it as DOUBLE values - where the stored 0.1
+//! (0.100000001490116...) is not equal to it. DuckDB compares both as FLOAT values, so the constants are written
+//! with their exact values instead, as DOUBLE constants: the comparison of the column with them in DOUBLE
+//! precision is the comparison of the FLOAT values.
+static string WriteFloatFilter(const dbconnector::table_scan::FilterPushdown::Config &config, const string &column_name,
+                               const TableFilter &filter) {
+	using namespace dbconnector;
+
+	auto &expr = table_scan::FilterUtil::GetExpression(filter, "MySQLFilterPushdown::TransformFilters");
+	auto double_expr = expr.Copy();
+	WidenFloatConstants(*double_expr);
+	auto quoted_name = query::QueryWriter::WriteQuotedAndEscaped(config.identifier_config, column_name);
+	return table_scan::FilterPushdown::TransformFilterExpression(config, quoted_name, *double_expr);
+}
+
 //! Zero (and, optionally, incomplete) dates are read as NULL, but MySQL evaluates the filter against the stored
 //! value - rewrite the filter "P(col)" into "(P(col) AND NOT Z(col)) OR (Z(col) AND P(NULL))", where Z(col) is TRUE
 //! for the stored values that are read as NULL. P(NULL) is a constant expression, so MySQL folds it and can still
@@ -142,7 +195,12 @@ string MySQLFilterPushdown::TransformFilters(ClientContext &context, const vecto
 		column_t col_id = column_ids[entry.GetIndex()];
 		auto column_name = names[col_id];
 		auto &filter = entry.Filter();
-		auto new_filter = FilterPushdown::TransformFilter(pushdown_config, column_name, filter, col_id);
+		string new_filter;
+		if (!IsVirtualColumn(col_id) && types[col_id].id() == LogicalTypeId::FLOAT) {
+			new_filter = WriteFloatFilter(pushdown_config, column_name, filter);
+		} else {
+			new_filter = FilterPushdown::TransformFilter(pushdown_config, column_name, filter, col_id);
+		}
 		if (!new_filter.empty() && !IsVirtualColumn(col_id) && MySQLTypes::IsDateTimeType(types[col_id])) {
 			new_filter = WriteDateTimeFilter(pushdown_config, type_config, column_name, filter, new_filter);
 		}

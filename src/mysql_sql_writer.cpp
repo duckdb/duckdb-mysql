@@ -37,6 +37,7 @@
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 
 #include "mysql_types.hpp"
 #include "mysql_utils.hpp"
@@ -429,11 +430,20 @@ string MySQLSQLWriter::WriteOperator(const OperatorExpression &op) {
 	case ExpressionType::COMPARE_NOT_IN: {
 		string result = "(" + WriteExpression(*children[0]);
 		result += op.GetExpressionType() == ExpressionType::COMPARE_IN ? " IN (" : " NOT IN (";
+		vector<reference<const ParsedExpression>> elements;
 		for (idx_t i = 1; i < children.size(); i++) {
-			if (i > 1) {
-				result += ", ";
+			elements.push_back(*children[i]);
+		}
+		vector<string> float_literals;
+		if (TryWriteFloatLiterals(op.GetExpressionType(), *children[0], elements, float_literals)) {
+			result += StringUtil::Join(float_literals, ", ");
+		} else {
+			for (idx_t i = 1; i < children.size(); i++) {
+				if (i > 1) {
+					result += ", ";
+				}
+				result += WriteExpression(*children[i]);
 			}
-			result += WriteExpression(*children[i]);
 		}
 		result += "))";
 		return result;
@@ -527,6 +537,15 @@ string MySQLSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		return WriteWindow(expr.Cast<WindowExpression>());
 	case ExpressionClass::COMPARISON: {
 		auto &comparison = expr.Cast<ComparisonExpression>();
+		vector<string> float_literals;
+		if (TryWriteFloatLiterals(expr.GetExpressionType(), comparison.Left(), {comparison.Right()}, float_literals)) {
+			return MySQLWriteComparison(expr.GetExpressionType(), WriteExpression(comparison.Left()),
+			                            float_literals[0]);
+		}
+		if (TryWriteFloatLiterals(expr.GetExpressionType(), comparison.Right(), {comparison.Left()}, float_literals)) {
+			return MySQLWriteComparison(expr.GetExpressionType(), float_literals[0],
+			                            WriteExpression(comparison.Right()));
+		}
 		return MySQLWriteComparison(expr.GetExpressionType(), WriteExpression(comparison.Left()),
 		                            WriteExpression(comparison.Right()));
 	}
@@ -549,21 +568,23 @@ string MySQLSQLWriter::WriteExpression(const ParsedExpression &expr) {
 			// MySQL's CAST diverges from DuckDB's for malformed input (NULL / partial values
 			// instead of errors), numeric strings ('1e2', '5.7') and time zone offsets
 			// (SupportsPushdown verifies that the cast succeeds)
-			auto value = cast_expr.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
-			// strings without an explicit offset are cast to TIMESTAMP WITH TIME ZONE in the
-			// session time zone, which requires the client context
-			auto cast_result = target_type.id() == LogicalTypeId::TIMESTAMP_TZ ? value.TryCastAs(context, target_type)
-			                                                                   : value.DefaultTryCastAs(target_type);
-			if (!cast_result) {
+			Value cast_result;
+			if (!TryGetLiteral(expr, cast_result)) {
 				throw InternalException("MySQLSQLWriter: cast of literal failed - should have been blocked by "
 				                        "SupportsPushdown");
 			}
-			return WriteConstant(*cast_result);
+			return WriteConstant(cast_result);
 		}
 		return "CAST(" + WriteExpression(cast_expr.Child()) + " AS " + WriteCastType(target_type) + ")";
 	}
 	case ExpressionClass::BETWEEN: {
 		auto &between = expr.Cast<BetweenExpression>();
+		vector<string> float_literals;
+		if (TryWriteFloatLiterals(expr.GetExpressionType(), between.Input(),
+		                          {between.LowerBound(), between.UpperBound()}, float_literals)) {
+			return "(" + WriteExpression(between.Input()) + " BETWEEN " + float_literals[0] + " AND " +
+			       float_literals[1] + ")";
+		}
 		return "(" + WriteExpression(between.Input()) + " BETWEEN " + WriteExpression(between.LowerBound()) + " AND " +
 		       WriteExpression(between.UpperBound()) + ")";
 	}
@@ -909,6 +930,140 @@ string MySQLSQLWriter::WriteTableRef(const TableRef &ref) {
 }
 
 //===--------------------------------------------------------------------===//
+// FLOAT comparisons
+//===--------------------------------------------------------------------===//
+bool MySQLSQLWriter::TryGetLiteral(const ParsedExpression &expr, Value &result) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT:
+		result = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		return true;
+	case ExpressionClass::CAST: {
+		auto &cast_expr = expr.Cast<CastExpression>();
+		if (cast_expr.IsTryCast() || cast_expr.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		LogicalType target_type = MySQLTypes::ToLogicalType(cast_expr.TargetType());
+		auto value = cast_expr.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
+		// strings without an explicit offset are cast to TIMESTAMP WITH TIME ZONE in the
+		// session time zone, which requires the client context
+		auto cast_result = target_type.id() == LogicalTypeId::TIMESTAMP_TZ ? value.TryCastAs(context, target_type)
+		                                                                   : value.DefaultTryCastAs(target_type);
+		if (!cast_result) {
+			return false;
+		}
+		result = std::move(*cast_result);
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+void MySQLSQLWriter::AddToTableScope(const TableRef &ref) {
+	switch (ref.type) {
+	case TableReferenceType::BASE_TABLE: {
+		auto table = LookupTable(ref.Cast<BaseTableRef>());
+		if (!table) {
+			table_scope.has_unknown_tables = true;
+			return;
+		}
+		auto &columns = table_scope.tables[MySQLBindingName(ref)];
+		for (auto &column : table->GetColumns().Logical()) {
+			columns[column.GetName().GetIdentifierName()] = column.GetType().id() == LogicalTypeId::FLOAT;
+		}
+		return;
+	}
+	case TableReferenceType::JOIN: {
+		auto &join = ref.Cast<JoinRef>();
+		AddToTableScope(*join.left);
+		AddToTableScope(*join.right);
+		return;
+	}
+	default:
+		table_scope.has_unknown_tables = true;
+		return;
+	}
+}
+
+//! Whether the expression is a reference to a FLOAT column of one of the tables in the FROM clause
+bool MySQLSQLWriter::IsFloatColumn(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto names = MySQLColumnRefNames(expr.Cast<ColumnRefExpression>());
+	if (names.size() == 2) {
+		auto table = table_scope.tables.find(names[0].GetIdentifierName());
+		if (table == table_scope.tables.end()) {
+			return false;
+		}
+		auto column = table->second.find(names[1].GetIdentifierName());
+		return column != table->second.end() && column->second;
+	}
+	if (names.size() != 1 || table_scope.has_unknown_tables) {
+		return false;
+	}
+	// an unqualified reference: the tables that have a column with this name must all have a FLOAT one
+	bool found = false;
+	for (auto &table : table_scope.tables) {
+		auto column = table.second.find(names[0].GetIdentifierName());
+		if (column == table.second.end()) {
+			continue;
+		}
+		if (!column->second) {
+			return false;
+		}
+		found = true;
+	}
+	return found;
+}
+
+//! DuckDB compares a FLOAT column with DECIMAL, integer and string literals as FLOAT values: the literals are cast
+//! to FLOAT. MySQL compares them as DOUBLE values, where the stored FLOAT 0.1 (0.100000001490116...) is not equal
+//! to the literal 0.1. When the expression is a FLOAT column and DuckDB compares it with the literals as FLOAT
+//! values, the literals are written as the FLOAT values they are cast to, as DOUBLE literals with the exact value:
+//! the comparison in DOUBLE precision is then the comparison of the FLOAT values.
+bool MySQLSQLWriter::TryWriteFloatLiterals(ExpressionType comparison_type, const ParsedExpression &column,
+                                           const vector<reference<const ParsedExpression>> &literals,
+                                           vector<string> &result) {
+	result.clear();
+	if (!IsFloatColumn(column)) {
+		return false;
+	}
+	vector<Value> values;
+	LogicalType compared_type = LogicalType::FLOAT;
+	for (auto &literal : literals) {
+		Value value;
+		if (!TryGetLiteral(literal.get(), value)) {
+			return false;
+		}
+		if (!BoundComparisonExpression::TryBindComparison(context, compared_type, value.type(), compared_type,
+		                                                  comparison_type)) {
+			return false;
+		}
+		values.push_back(std::move(value));
+	}
+	if (compared_type.id() != LogicalTypeId::FLOAT) {
+		// e.g. DOUBLE literals: the values are compared as DOUBLE values in DuckDB as well
+		return false;
+	}
+	for (auto &value : values) {
+		auto float_value = value.DefaultTryCastAs(LogicalType::FLOAT);
+		if (!float_value) {
+			return false;
+		}
+		if (float_value->IsNull()) {
+			result.push_back("NULL");
+			continue;
+		}
+		if (!Value::FloatIsFinite(FloatValue::Get(*float_value))) {
+			return false;
+		}
+		result.push_back(MySQLWriteDoubleLiteral(FloatValue::Get(*float_value)));
+	}
+	return true;
+}
+
+//===--------------------------------------------------------------------===//
 // Result modifiers
 //===--------------------------------------------------------------------===//
 string MySQLSQLWriter::WriteOrderList(const vector<OrderByNode> &orders,
@@ -1065,6 +1220,9 @@ string MySQLSQLWriter::WriteSelectNode(const SelectNode &node) {
 			}
 		}
 	}
+	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
+		AddToTableScope(*node.from_table);
+	}
 	if (node.from_table && node.from_table->type == TableReferenceType::BASE_TABLE) {
 		// the only table, the WHERE clause can only refer to its columns (or to the outer queries)
 		result +=
@@ -1078,6 +1236,8 @@ string MySQLSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.where_clause) {
 		result += " WHERE " + WriteExpression(*node.where_clause);
 	}
+	// the clauses below can refer to the aliases of the select list
+	table_scope = TableScope();
 	if (!node.groups.grouping_sets.empty()) {
 		if (node.groups.grouping_sets.size() > 1) {
 			throw InternalException("MySQLSQLWriter: GROUPING SETS should have been blocked by SupportsPushdown");
@@ -1132,7 +1292,12 @@ string MySQLSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 		          WriteExpression(*node.set_info->expressions[i]);
 	}
 	if (node.set_info->condition) {
+		AddToTableScope(*node.table);
+		if (node.from_table) {
+			AddToTableScope(*node.from_table);
+		}
 		result += " WHERE " + WriteDMLWhereClause(*node.set_info->condition);
+		table_scope = TableScope();
 	}
 	if (!node.returning_list.empty()) {
 		throw InternalException("MySQLSQLWriter: RETURNING clause should have been blocked by SupportsPushdown");
@@ -1158,7 +1323,12 @@ string MySQLSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	}
 	SetDMLTarget(*node.table);
 	if (node.condition) {
+		AddToTableScope(*node.table);
+		for (auto &clause : node.using_clauses) {
+			AddToTableScope(*clause);
+		}
 		result += " WHERE " + WriteDMLWhereClause(*node.condition);
+		table_scope = TableScope();
 	}
 	if (!node.returning_list.empty()) {
 		throw InternalException("MySQLSQLWriter: RETURNING clause should have been blocked by SupportsPushdown");
@@ -1208,7 +1378,11 @@ string MySQLSQLWriter::WriteQueryNode(const QueryNode &node) {
 	}
 	query_depth++;
 	auto dml_target_p = dml_target;
+	// the tables of the outer query nodes are not looked at: a reference may be to a table of this node
+	auto table_scope_p = std::move(table_scope);
+	table_scope = TableScope();
 	auto result = WriteQueryNodeInternal(node);
+	table_scope = std::move(table_scope_p);
 	dml_target = std::move(dml_target_p);
 	query_depth--;
 	for (auto &cte : node.cte_map.map) {
