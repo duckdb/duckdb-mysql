@@ -1,4 +1,5 @@
 #include "mysql_filter_pushdown.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/enum_util.hpp"
@@ -89,6 +90,9 @@ static Identifier GetCatalogName(const LogicalGet &get) {
 }
 
 bool MySQLFilterPushdown::CanPushExpressionDown(ClientContext &ctx, const LogicalGet &get, Expression &expr) {
+	if (!get.GetExpressionColumn(expr).IsValid()) {
+		return false;
+	}
 	using namespace dbconnector;
 
 	auto catalog_name = GetCatalogName(get);
@@ -109,29 +113,30 @@ dbconnector::table_scan::FilterPushdown::Config MySQLFilterPushdown::CreatePushd
 }
 
 //! Replace the FLOAT constants of the filter with DOUBLE constants that hold the same value
-static void WidenFloatConstants(Expression &expr) {
-	switch (expr.GetExpressionClass()) {
+static void WidenFloatConstants(unique_ptr<Expression> &expr) {
+	switch (expr->GetExpressionClass()) {
 	case ExpressionClass::BOUND_CONSTANT: {
-		auto &constant = expr.Cast<BoundConstantExpression>();
+		// constant expressions are immutable, the constant is replaced
+		auto &constant = expr->Cast<BoundConstantExpression>();
 		auto &value = constant.GetValue();
 		if (value.type().id() == LogicalTypeId::FLOAT && !value.IsNull()) {
-			constant.SetValue(Value::DOUBLE(FloatValue::Get(value)));
+			expr = constant.WithValue(Value::DOUBLE(FloatValue::Get(value)));
 		}
 		return;
 	}
 	case ExpressionClass::BOUND_FUNCTION: {
 		// the optional filters keep the filter that is pushed down in their bind data
-		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto &func = expr->Cast<BoundFunctionExpression>();
 		auto &function_name = func.Function().GetName();
 		if (func.BindInfo() && function_name == OptionalFilterScalarFun::NAME) {
-			auto &data = func.BindInfoMutable()->Cast<OptionalFilterFunctionData>();
+			auto &data = func.BindInfoMutable().write().Cast<OptionalFilterFunctionData>();
 			if (data.child_filter_expr) {
-				WidenFloatConstants(*data.child_filter_expr);
+				WidenFloatConstants(data.child_filter_expr);
 			}
 		} else if (func.BindInfo() && function_name == SelectivityOptionalFilterScalarFun::NAME) {
-			auto &data = func.BindInfoMutable()->Cast<SelectivityOptionalFilterFunctionData>();
+			auto &data = func.BindInfoMutable().write().Cast<SelectivityOptionalFilterFunctionData>();
 			if (data.child_filter_expr) {
-				WidenFloatConstants(*data.child_filter_expr);
+				WidenFloatConstants(data.child_filter_expr);
 			}
 		}
 		break;
@@ -139,7 +144,7 @@ static void WidenFloatConstants(Expression &expr) {
 	default:
 		break;
 	}
-	ExpressionIterator::EnumerateChildren(expr, [](Expression &child) { WidenFloatConstants(child); });
+	ExpressionIterator::EnumerateChildren(*expr, [](unique_ptr<Expression> &child) { WidenFloatConstants(child); });
 }
 
 //! MySQL has no FLOAT literals: a FLOAT constant that is written with the digits DuckDB prints it with ("0.1") is
@@ -153,7 +158,7 @@ static string WriteFloatFilter(const dbconnector::table_scan::FilterPushdown::Co
 
 	auto &expr = table_scan::FilterUtil::GetExpression(filter, "MySQLFilterPushdown::TransformFilters");
 	auto double_expr = expr.Copy();
-	WidenFloatConstants(*double_expr);
+	WidenFloatConstants(double_expr);
 	auto quoted_name = query::QueryWriter::WriteQuotedAndEscaped(config.identifier_config, column_name);
 	return table_scan::FilterPushdown::TransformFilterExpression(config, quoted_name, *double_expr);
 }
@@ -191,7 +196,7 @@ string MySQLFilterPushdown::TransformFilters(ClientContext &context, const vecto
 	MySQLTypeConfig type_config(context);
 
 	string result;
-	for (auto &entry : *filters) {
+	for (auto &entry : filters->ColumnFilters()) {
 		column_t col_id = column_ids[entry.GetIndex()];
 		auto column_name = names[col_id];
 		auto &filter = entry.Filter();

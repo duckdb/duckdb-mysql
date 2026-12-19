@@ -11,7 +11,7 @@ namespace duckdb {
 //! Number of the "binary" character set (identical in MySQL and MariaDB)
 static constexpr unsigned int MYSQL_BINARY_CHARSET_NUMBER = 63;
 
-static bool GetBoolOption(ClientContext &context, const std::string &opt_name) {
+static bool GetBoolOption(Context &context, const std::string &opt_name) {
 	Value val;
 	if (context.TryGetCurrentSetting(Identifier(opt_name), val)) {
 		return BooleanValue::Get(val);
@@ -22,7 +22,10 @@ static bool GetBoolOption(ClientContext &context, const std::string &opt_name) {
 MySQLTypeConfig::MySQLTypeConfig() {
 }
 
-MySQLTypeConfig::MySQLTypeConfig(ClientContext &context)
+MySQLTypeConfig::MySQLTypeConfig(ClientContext &context) : MySQLTypeConfig(context.GetContext()) {
+}
+
+MySQLTypeConfig::MySQLTypeConfig(Context &context)
     : bit1_as_boolean(GetBoolOption(context, "mysql_bit1_as_boolean")),
       tinyint1_as_boolean(GetBoolOption(context, "mysql_tinyint1_as_boolean")),
       time_as_time(GetBoolOption(context, "mysql_time_as_time")),

@@ -45,6 +45,9 @@ public:
 	string GetCatalogType() override {
 		return "mysql";
 	}
+	//! The schema that unqualified names resolve in. The pushed down SQL leaves such names unqualified, so that
+	//! MySQL resolves them in the database of the connection - the schema is reported only when it is this database
+	optional<Identifier> GetDefaultSchema() const override;
 
 	static string GetConnectionString(ClientContext &context, const string &attach_path, string secret_name);
 
@@ -123,6 +126,8 @@ private:
 private:
 	MySQLSchemaSet schemas;
 	string default_schema;
+	//! The database the connections use by default (the "db" connection parameter)
+	string connection_database;
 	MySQLCapabilities capabilities;
 	shared_ptr<MySQLConnectionPool> connection_pool;
 	bool remote_pushdown_enabled;

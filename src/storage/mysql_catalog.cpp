@@ -40,6 +40,7 @@ MySQLCatalog::MySQLCatalog(AttachedDatabase &db_p, string connection_string_p, s
 	unordered_set<string> unused;
 	std::tie(connection_params, unused) = MySQLUtils::ParseConnectionParameters(connection_string);
 	default_schema = schemas_to_load.size() > 0 ? schemas_to_load[0] : connection_params.db;
+	connection_database = connection_params.db;
 
 	auto pooled = connection_pool->ForceAcquire();
 	auto server_info = pooled->GetServerInfo();
@@ -48,6 +49,14 @@ MySQLCatalog::MySQLCatalog(AttachedDatabase &db_p, string connection_string_p, s
 }
 
 MySQLCatalog::~MySQLCatalog() = default;
+
+optional<Identifier> MySQLCatalog::GetDefaultSchema() const {
+	if (default_schema.empty() || default_schema != connection_database) {
+		// "main" is mapped to the default schema in LookupSchema
+		return Identifier(DEFAULT_SCHEMA);
+	}
+	return Identifier(default_schema);
+}
 
 bool MySQLCatalog::SupportsPushdown(const QueryNode &node) {
 	switch (node.type) {
@@ -474,19 +483,19 @@ optional_ptr<CatalogEntry> MySQLCatalog::CreateSchema(CatalogTransaction transac
 		try_drop.SetName(info.GetQualifiedName().Schema());
 		try_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
 		try_drop.cascade = false;
-		schemas.DropEntry(mysql_transaction, try_drop);
+		schemas.DropEntry(transaction.GetContext(), mysql_transaction, try_drop);
 	}
-	return schemas.CreateSchema(mysql_transaction, info);
+	return schemas.CreateSchema(transaction.GetContext(), mysql_transaction, info);
 }
 
 void MySQLCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto &mysql_transaction = MySQLTransaction::Get(context, *this);
-	return schemas.DropEntry(mysql_transaction, info);
+	return schemas.DropEntry(context, mysql_transaction, info);
 }
 
 void MySQLCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
 	auto &mysql_transaction = MySQLTransaction::Get(context, *this);
-	schemas.Scan(mysql_transaction, [&](CatalogEntry &schema) { callback(schema.Cast<MySQLSchemaEntry>()); });
+	schemas.Scan(context, mysql_transaction, [&](CatalogEntry &schema) { callback(schema.Cast<MySQLSchemaEntry>()); });
 }
 
 optional_ptr<SchemaCatalogEntry> MySQLCatalog::LookupSchema(CatalogTransaction transaction,
@@ -501,7 +510,7 @@ optional_ptr<SchemaCatalogEntry> MySQLCatalog::LookupSchema(CatalogTransaction t
 		schema_name = default_schema;
 	}
 	auto &mysql_transaction = MySQLTransaction::Get(transaction.GetContext(), *this);
-	auto entry = schemas.GetEntry(mysql_transaction, schema_name);
+	auto entry = schemas.GetEntry(transaction.GetContext(), mysql_transaction, schema_name);
 	if (!entry && if_not_found != OnEntryNotFound::RETURN_NULL) {
 		throw BinderException("Schema with name \"%s\" not found", schema_name);
 	}
@@ -521,10 +530,10 @@ void MySQLCatalog::MaterializeMySQLScans(PhysicalOperator &op) {
 		auto &table_scan = op.Cast<PhysicalTableScan>();
 		auto &function_name = table_scan.function.GetName().GetIdentifierName();
 		if (MySQLCatalog::IsMySQLScan(function_name)) {
-			auto &bind_data = table_scan.bind_data->Cast<MySQLBindData>();
+			auto &bind_data = table_scan.bind_data.write().Cast<MySQLBindData>();
 			bind_data.optimizer_streaming = MySQLResultStreaming::FORCE_MATERIALIZATION;
 		} else if (MySQLCatalog::IsMySQLQuery(function_name)) {
-			auto &bind_data = table_scan.bind_data->Cast<MySQLQueryBindData>();
+			auto &bind_data = table_scan.bind_data.write().Cast<MySQLQueryBindData>();
 			bind_data.optimizer_streaming = MySQLResultStreaming::FORCE_MATERIALIZATION;
 		}
 	}
@@ -553,7 +562,7 @@ FROM information_schema.tables
 WHERE table_schema = ${SCHEMA_NAME};
 )",
 	                                 "${SCHEMA_NAME}", MySQLUtils::WriteLiteral(default_schema));
-	auto result = postgres_transaction.GetConnection().Query(context, query);
+	auto result = postgres_transaction.GetConnection(context).Query(context, query);
 	DatabaseSize size;
 	size.free_blocks = 0;
 	size.total_blocks = 0;
@@ -618,7 +627,7 @@ uint64_t MySQLCatalog::GetConnectSessionConnection(ClientContext &context) {
 		try {
 			auto &conn = connection.GetConnection();
 			// the session is not run in a MySQLTransaction, which initializes the connections it acquires
-			conn.Initialize(client, MySQLTransaction::GetConnectionInitOptions(client));
+			conn.Initialize(client, MySQLTransaction::GetConnectionInitOptions(client.GetContext()));
 			if (access_mode == AccessMode::READ_ONLY) {
 				// the statements of the session used to run in read-only transactions - keep the transactions of
 				// the session read-only, including the autocommit statements (resetting the connection, when it is
