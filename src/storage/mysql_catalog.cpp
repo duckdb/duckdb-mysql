@@ -40,6 +40,7 @@ MySQLCatalog::MySQLCatalog(AttachedDatabase &db_p, string connection_string_p, s
 	unordered_set<string> unused;
 	std::tie(connection_params, unused) = MySQLUtils::ParseConnectionParameters(connection_string);
 	default_schema = schemas_to_load.size() > 0 ? schemas_to_load[0] : connection_params.db;
+	connection_database = connection_params.db;
 
 	auto pooled = connection_pool->ForceAcquire();
 	auto server_info = pooled->GetServerInfo();
@@ -48,6 +49,14 @@ MySQLCatalog::MySQLCatalog(AttachedDatabase &db_p, string connection_string_p, s
 }
 
 MySQLCatalog::~MySQLCatalog() = default;
+
+optional<Identifier> MySQLCatalog::GetDefaultSchema() const {
+	if (default_schema.empty() || default_schema != connection_database) {
+		// "main" is mapped to the default schema in LookupSchema
+		return Identifier(DEFAULT_SCHEMA);
+	}
+	return Identifier(default_schema);
+}
 
 bool MySQLCatalog::SupportsPushdown(const QueryNode &node) {
 	switch (node.type) {
