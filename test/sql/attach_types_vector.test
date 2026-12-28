@@ -1,0 +1,168 @@
+# name: test/sql/attach_types_vector.test
+# description: Test reading and writing VECTOR columns as BLOB (issue #400)
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+statement ok
+CALL mysql_execute('s', 'DROP TABLE IF EXISTS vector_tbl')
+
+# the VECTOR type is only available in MySQL 9.0+ and MariaDB 11.7+, version comments are used to create the column
+# as VARBINARY on older servers: it must be read the same way there
+statement ok
+CALL mysql_execute('s', 'CREATE TABLE vector_tbl(id INTEGER PRIMARY KEY, v VARBINARY(12))')
+
+statement ok
+CALL mysql_execute('s', 'ALTER TABLE vector_tbl COMMENT ''issue 400'' /*!90000 , MODIFY v VECTOR(3) */ /*M!110700 , MODIFY v VECTOR(3) */')
+
+# the values are packed little-endian floats: [1,2,3] and [-1,0,3]
+statement ok
+CALL mysql_execute('s', 'INSERT INTO vector_tbl VALUES (1, x''0000803F0000004000004040''), (2, NULL), (3, x''000080BF0000000000004040'')')
+
+foreach remote_pushdown false true
+
+statement ok
+SET mysql_enable_remote_pushdown={remote_pushdown}
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vector_tbl)
+----
+id	INTEGER
+v	BLOB
+
+query II
+SELECT * FROM s.vector_tbl ORDER BY id
+----
+1	\x00\x00\x80?\x00\x00\x00@\x00\x00@@
+2	NULL
+3	\x00\x00\x80\xBF\x00\x00\x00\x00\x00\x00@@
+
+# the type is taken from the result set metadata
+query II
+SELECT typeof(v), v FROM mysql_query('s', 'SELECT v FROM vector_tbl ORDER BY id')
+----
+BLOB	\x00\x00\x80?\x00\x00\x00@\x00\x00@@
+BLOB	NULL
+BLOB	\x00\x00\x80\xBF\x00\x00\x00\x00\x00\x00@@
+
+statement ok
+CREATE OR REPLACE TEMP TABLE local_vectors AS SELECT * FROM s.vector_tbl
+
+query III
+SELECT id, typeof(v), octet_length(v) FROM local_vectors ORDER BY id
+----
+1	BLOB	12
+2	BLOB	NULL
+3	BLOB	12
+
+query I
+SELECT id FROM s.vector_tbl WHERE v IS NULL
+----
+2
+
+# MySQL does not allow to compare VECTOR values with binary strings, they are cast to BINARY in the pushed down queries
+query I
+SELECT id FROM s.vector_tbl WHERE v = '\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB
+----
+1
+
+query I
+SELECT id FROM s.vector_tbl WHERE v <> '\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB
+----
+3
+
+query I
+SELECT id FROM s.vector_tbl WHERE v > '\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB
+----
+3
+
+query I
+SELECT id FROM s.vector_tbl WHERE v BETWEEN '\x00'::BLOB AND '\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB
+----
+1
+
+query I
+SELECT id FROM s.vector_tbl WHERE v IN ('\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB, 'a'::BLOB)
+----
+1
+
+query I
+SELECT id FROM s.vector_tbl WHERE v IS DISTINCT FROM '\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM s.vector_tbl ORDER BY v DESC LIMIT 2
+----
+3
+1
+
+query IIII
+SELECT count(v), min(v), max(v), count(DISTINCT v) FROM s.vector_tbl
+----
+2	\x00\x00\x80?\x00\x00\x00@\x00\x00@@	\x00\x00\x80\xBF\x00\x00\x00\x00\x00\x00@@	2
+
+query II
+SELECT v, count(*) FROM s.vector_tbl GROUP BY v ORDER BY v
+----
+\x00\x00\x80?\x00\x00\x00@\x00\x00@@	1
+\x00\x00\x80\xBF\x00\x00\x00\x00\x00\x00@@	1
+NULL	1
+
+query II
+SELECT a.id, b.id FROM s.vector_tbl a JOIN s.vector_tbl b ON a.v = b.v ORDER BY 1
+----
+1	1
+3	3
+
+# join filters are pushed down
+query I
+SELECT a.id FROM s.vector_tbl a JOIN (FROM local_vectors WHERE id = 1) b ON a.v = b.v
+----
+1
+
+# values can be written back
+statement ok
+INSERT INTO s.vector_tbl SELECT id + 10, v FROM local_vectors
+
+statement ok
+UPDATE s.vector_tbl SET v = '\x00\x00\x00\x00\x00\x00\x00@\x00\x00@@'::BLOB WHERE id > 10 AND v > '\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB
+
+query II
+SELECT * FROM s.vector_tbl WHERE id > 10 ORDER BY id
+----
+11	\x00\x00\x80?\x00\x00\x00@\x00\x00@@
+12	NULL
+13	\x00\x00\x00\x00\x00\x00\x00@\x00\x00@@
+
+statement ok
+UPDATE s.vector_tbl SET v = v WHERE id = 11
+
+statement ok
+DELETE FROM s.vector_tbl WHERE id > 10 AND v = '\x00\x00\x80?\x00\x00\x00@\x00\x00@@'::BLOB
+
+query I
+SELECT id FROM s.vector_tbl WHERE id > 10 ORDER BY id
+----
+12
+13
+
+statement ok
+DELETE FROM s.vector_tbl WHERE id > 10
+
+endloop
+
+statement ok
+CALL mysql_execute('s', 'DROP TABLE vector_tbl')

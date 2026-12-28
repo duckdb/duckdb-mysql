@@ -58,6 +58,9 @@ public:
 	//! A MySQL expression that returns the DATE / DATETIME / TIMESTAMP value as it is read: the values that are
 	//! read as NULL are replaced with NULL
 	static string WriteNormalizedDate(const MySQLTypeConfig &type_config, const string &column);
+	//! A MySQL expression that returns the VECTOR value as it is read: as a binary string. MySQL VECTOR values can
+	//! only be compared with other VECTOR values and only for equality.
+	static string WriteVectorAsBinary(const string &column);
 	static LogicalType ToLogicalType(optional_ptr<ParsedExpression> type_expr_ptr);
 	static LogicalType ToLogicalType(const TypeExpression &type_expr);
 };

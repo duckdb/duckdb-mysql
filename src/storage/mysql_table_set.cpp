@@ -67,6 +67,10 @@ void MySQLTableSet::AddColumn(MySQLTransaction &transaction, MySQLResult &result
 			table_info.generated_columns.insert(column_idx);
 		}
 	}
+	if (type_info.type_name == "vector" &&
+	    transaction.GetCatalog().GetVersion().server_type != MySQLServerType::MARIADB) {
+		table_info.vector_columns.insert(column_idx);
+	}
 	create_info.columns.AddColumn(std::move(column));
 }
 

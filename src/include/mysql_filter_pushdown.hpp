@@ -30,7 +30,7 @@ public:
 
 	string TransformFilters(ClientContext &context, const vector<column_t> &column_ids,
 	                        optional_ptr<TableFilterSet> filters, const vector<string> &names,
-	                        const vector<LogicalType> &types);
+	                        const vector<LogicalType> &types, const vector<bool> &is_vector);
 
 private:
 	dbconnector::table_scan::FilterPushdown::Config CreatePushdownConfig();
