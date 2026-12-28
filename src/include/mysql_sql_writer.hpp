@@ -54,6 +54,8 @@ class CommonTableExpressionMap;
 //! * zero (and, optionally, incomplete) dates are read as NULL, so the tables with DATE / DATETIME / TIMESTAMP
 //!   columns are replaced with derived tables that return these values as NULL, and the references to such
 //!   columns of the UPDATE / DELETE target table (which cannot be a derived table) are replaced likewise
+//! * MySQL VECTOR columns are read as BLOB, but cannot be compared with binary strings: they are cast to BINARY,
+//!   in the same derived tables and references as the dates
 //! Constructs that cannot be serialized are rejected up-front by MySQLCatalog::SupportsPushdown -
 //! encountering them here is an internal error.
 struct MySQLVersion;
@@ -89,6 +91,7 @@ private:
 	                                   optional_ptr<const ParsedExpression> where_clause = nullptr);
 	optional_ptr<TableCatalogEntry> LookupTable(const BaseTableRef &base);
 	case_insensitive_set_t GetDateColumns(const BaseTableRef &base);
+	case_insensitive_set_t GetVectorColumns(const BaseTableRef &base);
 	string WriteRawDateCondition(const ParsedExpression &conjunct, const string &binding_name,
 	                             const case_insensitive_set_t &date_columns);
 	string WriteDMLWhereClause(const ParsedExpression &condition);
@@ -148,11 +151,12 @@ private:
 		//! may refer to them
 		bool has_unknown_tables = false;
 	} table_scope;
-	//! The UPDATE / DELETE target table, the references to its date columns are normalized
+	//! The UPDATE / DELETE target table, the references to its date and VECTOR columns are normalized
 	struct DMLTarget {
 		bool active = false;
 		string binding_name;
 		case_insensitive_set_t date_columns;
+		case_insensitive_set_t vector_columns;
 		idx_t query_depth = 0;
 	} dml_target;
 };

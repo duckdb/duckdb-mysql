@@ -114,7 +114,10 @@ LogicalType MySQLTypes::TypeToLogicalType(const MySQLTypeConfig &type_config, co
 	           type_info.type_name == "geometry" || type_info.type_name == "point" ||
 	           type_info.type_name == "linestring" || type_info.type_name == "polygon" ||
 	           type_info.type_name == "multipoint" || type_info.type_name == "multilinestring" ||
-	           type_info.type_name == "multipolygon" || type_info.type_name == "geomcollection") {
+	           type_info.type_name == "multipolygon" || type_info.type_name == "geomcollection" ||
+	           type_info.type_name == "vector") {
+		// VECTOR values are packed little-endian FLOATs. They are not read as FLOAT[n]: in MySQL VECTOR(n) values
+		// can have fewer than n entries, and MariaDB result metadata does not tell VECTOR from VARBINARY.
 		return LogicalType::BLOB;
 	} else if (type_info.type_name == "varchar" || type_info.type_name == "mediumtext" ||
 	           type_info.type_name == "longtext" || type_info.type_name == "text" || type_info.type_name == "enum" ||
@@ -186,6 +189,9 @@ LogicalType MySQLTypes::FieldToLogicalType(const MySQLTypeConfig &type_config, M
 	case MYSQL_TYPE_GEOMETRY:
 		type_data.type_name = "geometry";
 		break;
+	case MYSQL_TYPE_VECTOR:
+		type_data.type_name = "vector";
+		break;
 	case MYSQL_TYPE_NULL:
 		type_data.type_name = "null";
 		break;
@@ -195,6 +201,9 @@ LogicalType MySQLTypes::FieldToLogicalType(const MySQLTypeConfig &type_config, M
 	case MYSQL_TYPE_ENUM:
 		type_data.type_name = "enum";
 		break;
+	case MYSQL_TYPE_TINY_BLOB:
+	case MYSQL_TYPE_MEDIUM_BLOB:
+	case MYSQL_TYPE_LONG_BLOB:
 	case MYSQL_TYPE_BLOB:
 	case MYSQL_TYPE_STRING:
 	case MYSQL_TYPE_VAR_STRING:
@@ -315,6 +324,10 @@ string MySQLTypes::WriteNullDateCondition(const MySQLTypeConfig &type_config, co
 
 string MySQLTypes::WriteNormalizedDate(const MySQLTypeConfig &type_config, const string &column) {
 	return "IF(" + WriteNullDateCondition(type_config, column) + ", NULL, " + column + ")";
+}
+
+string MySQLTypes::WriteVectorAsBinary(const string &column) {
+	return "CAST(" + column + " AS BINARY)";
 }
 
 LogicalType MySQLTypes::ToLogicalType(optional_ptr<ParsedExpression> type_expr_ptr) {

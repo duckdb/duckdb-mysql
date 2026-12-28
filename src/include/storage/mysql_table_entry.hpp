@@ -39,6 +39,8 @@ struct MySQLTableInfo {
 	unordered_set<idx_t> generated_columns;
 	//! Logical indexes of columns that have a MySQL-side default value
 	unordered_set<idx_t> default_columns;
+	//! Logical indexes of VECTOR columns that cannot be compared with binary strings (only in MySQL, not in MariaDB)
+	unordered_set<idx_t> vector_columns;
 };
 
 class MySQLTableEntry : public TableCatalogEntry {
@@ -64,11 +66,14 @@ public:
 	bool IsGeneratedColumn(LogicalIndex index) const;
 	//! Whether the column has a MySQL-side default value, NULL values for such columns are replaced with the default
 	bool HasDefaultValue(LogicalIndex index) const;
+	//! Whether the column is a MySQL VECTOR column, it is read as BLOB but must be cast to BINARY to be compared
+	bool IsVectorColumn(LogicalIndex index) const;
 
 protected:
 	ColumnList columns;
 	unordered_set<idx_t> generated_columns;
 	unordered_set<idx_t> default_columns;
+	unordered_set<idx_t> vector_columns;
 };
 
 } // namespace duckdb

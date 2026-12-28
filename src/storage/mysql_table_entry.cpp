@@ -87,7 +87,8 @@ MySQLTableEntry::MySQLTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, C
 
 MySQLTableEntry::MySQLTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, MySQLTableInfo &info)
     : TableCatalogEntry(catalog, schema, *info.create_info), columns(std::move(info.create_info->columns)),
-      generated_columns(std::move(info.generated_columns)), default_columns(std::move(info.default_columns)) {
+      generated_columns(std::move(info.generated_columns)), default_columns(std::move(info.default_columns)),
+      vector_columns(std::move(info.vector_columns)) {
 	this->internal = TableIsInternal(schema, name.GetIdentifierName());
 }
 
@@ -101,6 +102,10 @@ bool MySQLTableEntry::IsGeneratedColumn(LogicalIndex index) const {
 
 bool MySQLTableEntry::HasDefaultValue(LogicalIndex index) const {
 	return default_columns.find(index.index) != default_columns.end();
+}
+
+bool MySQLTableEntry::IsVectorColumn(LogicalIndex index) const {
+	return vector_columns.find(index.index) != vector_columns.end();
 }
 
 unique_ptr<BaseStatistics> MySQLTableEntry::GetStatistics(ClientContext &context, column_t column_id) {
@@ -126,6 +131,7 @@ TableFunction MySQLTableEntry::GetScanFunction(ClientContext &context, unique_pt
 	for (auto &col : columns.Logical()) {
 		result->types.push_back(col.GetType());
 		result->names.emplace_back(col.GetName().GetIdentifierName());
+		result->is_vector.push_back(IsVectorColumn(col.Logical()));
 	}
 	bind_data = std::move(result);
 
