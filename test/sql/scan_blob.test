@@ -24,3 +24,22 @@ query III
 SELECT typeof(COLUMNS(*)) FROM blob_tbl LIMIT 1
 ----
 BLOB	BLOB	BLOB
+
+# BLOB columns are reported as BLOB of any size, but expressions can be reported as MEDIUM_BLOB / LONG_BLOB by MySQL
+statement ok
+CALL mysql_execute('msql', 'DROP TABLE IF EXISTS blob_expr_tbl')
+
+statement ok
+CALL mysql_execute('msql', 'CREATE TABLE blob_expr_tbl(t TEXT, lb LONGBLOB)')
+
+statement ok
+CALL mysql_execute('msql', 'INSERT INTO blob_expr_tbl VALUES (''abc'', x''8080FF'')')
+
+query IIIIII
+SELECT typeof(tb), tb, typeof(lb), lb, typeof(tc), tc FROM mysql_query('msql',
+    'SELECT CAST(t AS BINARY) tb, CONCAT(lb, lb) lb, CAST(t AS CHAR) tc FROM blob_expr_tbl')
+----
+BLOB	abc	BLOB	\x80\x80\xFF\x80\x80\xFF	VARCHAR	abc
+
+statement ok
+CALL mysql_execute('msql', 'DROP TABLE blob_expr_tbl')

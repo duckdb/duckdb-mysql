@@ -163,6 +163,17 @@ static string WriteFloatFilter(const dbconnector::table_scan::FilterPushdown::Co
 	return table_scan::FilterPushdown::TransformFilterExpression(config, quoted_name, *double_expr);
 }
 
+//! VECTOR columns are read as BLOB, but MySQL does not allow to compare them with binary strings
+static string WriteVectorFilter(const dbconnector::table_scan::FilterPushdown::Config &config,
+                                const string &column_name, const TableFilter &filter) {
+	using namespace dbconnector;
+
+	auto &expr = table_scan::FilterUtil::GetExpression(filter, "MySQLFilterPushdown::TransformFilters");
+	auto quoted_name = query::QueryWriter::WriteQuotedAndEscaped(config.identifier_config, column_name);
+	return table_scan::FilterPushdown::TransformFilterExpression(config, MySQLTypes::WriteVectorAsBinary(quoted_name),
+	                                                             expr);
+}
+
 //! Zero (and, optionally, incomplete) dates are read as NULL, but MySQL evaluates the filter against the stored
 //! value - rewrite the filter "P(col)" into "(P(col) AND NOT Z(col)) OR (Z(col) AND P(NULL))", where Z(col) is TRUE
 //! for the stored values that are read as NULL. P(NULL) is a constant expression, so MySQL folds it and can still
@@ -184,7 +195,7 @@ static string WriteDateTimeFilter(const dbconnector::table_scan::FilterPushdown:
 
 string MySQLFilterPushdown::TransformFilters(ClientContext &context, const vector<column_t> &column_ids,
                                              optional_ptr<TableFilterSet> filters, const vector<string> &names,
-                                             const vector<LogicalType> &types) {
+                                             const vector<LogicalType> &types, const vector<bool> &is_vector) {
 	using namespace dbconnector::table_scan;
 
 	if (!filters || !filters->HasFilters()) {
@@ -203,6 +214,8 @@ string MySQLFilterPushdown::TransformFilters(ClientContext &context, const vecto
 		string new_filter;
 		if (!IsVirtualColumn(col_id) && types[col_id].id() == LogicalTypeId::FLOAT) {
 			new_filter = WriteFloatFilter(pushdown_config, column_name, filter);
+		} else if (!IsVirtualColumn(col_id) && is_vector[col_id]) {
+			new_filter = WriteVectorFilter(pushdown_config, column_name, filter);
 		} else {
 			new_filter = FilterPushdown::TransformFilter(pushdown_config, column_name, filter, col_id);
 		}

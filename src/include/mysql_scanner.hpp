@@ -36,6 +36,8 @@ struct MySQLBindData : public FunctionData {
 	vector<MySQLType> mysql_types;
 	vector<string> names;
 	vector<LogicalType> types;
+	//! Whether the column is a MySQL VECTOR column (see MySQLTableEntry::IsVectorColumn)
+	vector<bool> is_vector;
 	MySQLResultStreaming optimizer_streaming = MySQLResultStreaming::UNINITIALIZED;
 
 public:
