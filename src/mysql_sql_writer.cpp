@@ -42,6 +42,7 @@
 #include "mysql_types.hpp"
 #include "mysql_utils.hpp"
 #include "mysql_version.hpp"
+#include "storage/mysql_table_entry.hpp"
 
 namespace duckdb {
 
@@ -215,15 +216,16 @@ string MySQLSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 		result += WriteIdentifier(column_name.GetIdentifierName());
 	}
 	if (dml_target.active) {
-		// a date column of the UPDATE / DELETE target table: unqualified references are only resolved against the
+		// a column of the UPDATE / DELETE target table: unqualified references are only resolved against the
 		// target outside of subqueries (inside them they may refer to the tables of the subquery)
-		bool is_target_date_column =
-		    (names.size() == 1 && query_depth == dml_target.query_depth &&
-		     dml_target.date_columns.count(names[0].GetIdentifierName()) > 0) ||
-		    (names.size() == 2 && StringUtil::CIEquals(names[0].GetIdentifierName(), dml_target.binding_name) &&
-		     dml_target.date_columns.count(names[1].GetIdentifierName()) > 0);
-		if (is_target_date_column) {
+		bool is_target_column =
+		    (names.size() == 1 && query_depth == dml_target.query_depth) ||
+		    (names.size() == 2 && StringUtil::CIEquals(names[0].GetIdentifierName(), dml_target.binding_name));
+		if (is_target_column && dml_target.date_columns.count(names.back().GetIdentifierName()) > 0) {
 			return MySQLTypes::WriteNormalizedDate(type_config, result);
+		}
+		if (is_target_column && dml_target.vector_columns.count(names.back().GetIdentifierName()) > 0) {
+			return MySQLTypes::WriteVectorAsBinary(result);
 		}
 	}
 	return result;
@@ -638,6 +640,21 @@ case_insensitive_set_t MySQLSQLWriter::GetDateColumns(const BaseTableRef &base) 
 	return result;
 }
 
+case_insensitive_set_t MySQLSQLWriter::GetVectorColumns(const BaseTableRef &base) {
+	case_insensitive_set_t result;
+	auto table = LookupTable(base);
+	if (!table) {
+		return result;
+	}
+	auto &mysql_table = table->Cast<MySQLTableEntry>();
+	for (auto &column : table->GetColumns().Logical()) {
+		if (mysql_table.IsVectorColumn(column.Logical())) {
+			result.insert(column.GetName().GetIdentifierName());
+		}
+	}
+	return result;
+}
+
 static string MySQLBindingName(const TableRef &ref) {
 	if (!ref.alias.empty()) {
 		return ref.alias.GetIdentifierName();
@@ -771,6 +788,7 @@ string MySQLSQLWriter::WriteNormalizedBaseTableRef(const BaseTableRef &base,
 	if (!table) {
 		return WriteBaseTableRef(base);
 	}
+	auto vector_columns = GetVectorColumns(base);
 	case_insensitive_set_t date_columns;
 	string select_list;
 	for (auto &column : table->GetColumns().Logical()) {
@@ -782,11 +800,13 @@ string MySQLSQLWriter::WriteNormalizedBaseTableRef(const BaseTableRef &base,
 		if (MySQLTypes::IsDateTimeType(column.GetType())) {
 			date_columns.insert(column_name);
 			select_list += MySQLTypes::WriteNormalizedDate(type_config, column_sql) + " AS " + column_sql;
+		} else if (vector_columns.count(column_name) > 0) {
+			select_list += MySQLTypes::WriteVectorAsBinary(column_sql) + " AS " + column_sql;
 		} else {
 			select_list += column_sql;
 		}
 	}
-	if (date_columns.empty()) {
+	if (date_columns.empty() && vector_columns.empty()) {
 		return WriteBaseTableRef(base);
 	}
 	// the derived table keeps the binding name of the table, MySQL merges it into the outer query
@@ -818,9 +838,10 @@ void MySQLSQLWriter::SetDMLTarget(const TableRef &target) {
 		return;
 	}
 	dml_target.date_columns = GetDateColumns(target.Cast<BaseTableRef>());
+	dml_target.vector_columns = GetVectorColumns(target.Cast<BaseTableRef>());
 	dml_target.binding_name = MySQLBindingName(target);
 	dml_target.query_depth = query_depth;
-	dml_target.active = !dml_target.date_columns.empty();
+	dml_target.active = !dml_target.date_columns.empty() || !dml_target.vector_columns.empty();
 }
 
 string MySQLSQLWriter::WriteDMLWhereClause(const ParsedExpression &condition) {
@@ -1265,7 +1286,8 @@ string MySQLSQLWriter::WriteSelectNode(const SelectNode &node) {
 string MySQLSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	string result = WriteCTEMap(node.cte_map);
 	result += "UPDATE ";
-	// the target table cannot be a derived table, the references to its date columns are normalized instead
+	// the target table cannot be a derived table, the references to its date and VECTOR columns are
+	// normalized instead
 	result += node.table->type == TableReferenceType::BASE_TABLE ? WriteBaseTableRef(node.table->Cast<BaseTableRef>())
 	                                                             : WriteTableRef(*node.table);
 	if (node.from_table) {
@@ -1309,7 +1331,8 @@ string MySQLSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 string MySQLSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	string result = WriteCTEMap(node.cte_map);
 	result += "DELETE FROM ";
-	// the target table cannot be a derived table, the references to its date columns are normalized instead
+	// the target table cannot be a derived table, the references to its date and VECTOR columns are
+	// normalized instead
 	result += node.table->type == TableReferenceType::BASE_TABLE ? WriteBaseTableRef(node.table->Cast<BaseTableRef>())
 	                                                             : WriteTableRef(*node.table);
 	if (!node.using_clauses.empty()) {
