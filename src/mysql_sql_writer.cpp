@@ -58,6 +58,14 @@ vector<string> MySQLSQLWriter::ToStatements(ClientContext &context, const MySQLV
 	return statements;
 }
 
+string MySQLSQLWriter::ToSQL(ClientContext &context, const MySQLVersion &version, const QueryNode &node) {
+	return MySQLSQLWriter(context, version).WriteQueryNode(node);
+}
+
+string MySQLSQLWriter::ToSQL(ClientContext &context, const MySQLVersion &version, const ParsedExpression &expr) {
+	return MySQLSQLWriter(context, version).WriteExpression(expr);
+}
+
 //===--------------------------------------------------------------------===//
 // Identifiers / Constants / Types
 //===--------------------------------------------------------------------===//

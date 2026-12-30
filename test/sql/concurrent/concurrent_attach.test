@@ -6,6 +6,21 @@ require mysql_scanner
 
 require-env MYSQL_TEST_DATABASE_AVAILABLE
 
+# auto-load the extension: otherwise every thread installs it on the first ATTACH, and reads the whole file into memory,
+# that is more memory than the CI has for the builds with sanitizers
+#
+# This also opens the first MySQL connection of the process, so the test does not cover opening it from multiple threads:
+# libmariadb does its global initialization there, which is not thread-safe and is synchronized in the extension.
+# To check that locally, comment out the ATTACH and DETACH below, and run only this test (the connection must be the
+# first one in the process) with the thread sanitizer, this can take several GB of memory:
+#   THREADSAN=1 make relassert
+#   ./build/relassert/test/unittest test/sql/concurrent/concurrent_attach.test
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL)
+
+statement ok
+DETACH s
+
 statement ok
 SET threads = 4
 

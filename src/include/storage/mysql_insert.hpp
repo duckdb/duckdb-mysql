@@ -18,6 +18,7 @@
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 
 namespace duckdb {
+class MySQLCopySession;
 
 class MySQLInsert : public PhysicalOperator {
 public:
@@ -36,6 +37,9 @@ public:
 	unique_ptr<BoundCreateTableInfo> info;
 	//! Physical indexes of the columns not specified in the INSERT, these are left for MySQL to fill with defaults
 	unordered_set<idx_t> unspecified_columns;
+	//! Set when the rows are inserted by COPY FROM DATABASE: they are inserted as they are, so NULL values are not
+	//! replaced with the default values of the columns, and foreign keys are not checked
+	shared_ptr<MySQLCopySession> copy_session;
 
 public:
 	// Source interface

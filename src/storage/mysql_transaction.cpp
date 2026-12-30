@@ -83,6 +83,17 @@ MySQLConnection &MySQLTransaction::GetConnection(ClientContext &context) {
 	return pooled_connection.GetConnection();
 }
 
+void MySQLTransaction::RestartAfterDDL(ClientContext &context) {
+	{
+		lock_guard<mutex> guard(transaction_lock);
+		if (transaction_state != MySQLTransactionState::TRANSACTION_STARTED) {
+			return;
+		}
+		transaction_state = MySQLTransactionState::TRANSACTION_NOT_YET_STARTED;
+	}
+	GetConnection(context);
+}
+
 uint64_t MySQLTransaction::GetConnectionId() {
 	return pooled_connection.Id();
 }

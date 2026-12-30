@@ -107,6 +107,16 @@ public:
 
 	void ClearCache();
 
+	//! The MySQL database that the "main" schema is mapped to, empty if there is none
+	const string &GetDefaultDatabase() const {
+		return default_schema;
+	}
+	//! Whether the catalog has the MySQL database as a schema (once the database exists) - it does not have it if
+	//! the catalog was attached with a list of schemas without this one
+	bool IncludesSchema(const string &name) const {
+		return schemas.IncludesSchema(name);
+	}
+
 	static void MaterializeMySQLScans(PhysicalOperator &op);
 	static bool IsMySQLScan(const string &name);
 	static bool IsMySQLQuery(const string &name);
