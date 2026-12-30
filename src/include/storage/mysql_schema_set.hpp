@@ -25,6 +25,8 @@ public:
 public:
 	optional_ptr<CatalogEntry> CreateSchema(ClientContext &context, MySQLTransaction &transaction,
 	                                        CreateSchemaInfo &info);
+	//! Whether the schema is loaded, all schemas are if no list of schemas was specified
+	bool IncludesSchema(const string &name) const;
 
 protected:
 	void LoadEntries(ClientContext &context, MySQLTransaction &transaction) override;

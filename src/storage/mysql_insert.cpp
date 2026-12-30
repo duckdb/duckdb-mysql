@@ -16,6 +16,7 @@
 #include "mysql_connection.hpp"
 #include "mysql_types.hpp"
 #include "storage/mysql_catalog.hpp"
+#include "storage/mysql_copy_database.hpp"
 #include "storage/mysql_table_entry.hpp"
 #include "storage/mysql_transaction.hpp"
 
@@ -72,7 +73,7 @@ vector<string> GetInsertColumns(const MySQLInsert &insert, MySQLTableEntry &entr
 		} else {
 			column_names.emplace_back(col.GetName().GetIdentifierName());
 			gstate.value_columns.push_back(col.Physical().index);
-			gstate.use_default.push_back(entry.HasDefaultValue(col.Logical()));
+			gstate.use_default.push_back(!insert.copy_session && entry.HasDefaultValue(col.Logical()));
 		}
 	}
 	return column_names;
@@ -113,6 +114,9 @@ unique_ptr<GlobalSinkState> MySQLInsert::GetGlobalSinkState(ClientContext &conte
 	auto result = make_uniq<MySQLInsertGlobalState>(context, *insert_table, varchar_types);
 	auto insert_columns = GetInsertColumns(*this, *insert_table, *result);
 	result->base_insert_query = GetBaseInsertQuery(*insert_table, insert_columns);
+	if (copy_session) {
+		copy_session->Begin(context, MySQLTransaction::Get(context, insert_table->catalog));
+	}
 	return std::move(result);
 }
 
@@ -256,6 +260,9 @@ SinkFinalizeType MySQLInsert::Finalize(Pipeline &pipeline, Event &event, ClientC
 		auto &con = transaction.GetConnection(context);
 		con.Execute(context, gstate.base_insert_query + gstate.insert_values);
 	}
+	if (copy_session) {
+		copy_session->End(context, MySQLTransaction::Get(context, gstate.table.catalog));
+	}
 	return SinkFinalizeType::READY;
 }
 
@@ -338,6 +345,14 @@ PhysicalOperator &MySQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 		throw InternalException("MySQLCatalog::PlanInsert: insert without a child plan");
 	}
 	MySQLCatalog::MaterializeMySQLScans(*plan);
+	auto copy_insert = dynamic_cast<LogicalMySQLCopyInsert *>(&op);
+	if (copy_insert) {
+		// the input is already cast
+		auto &insert = planner.Make<MySQLInsert>(op, op.table, copy_insert->unspecified_columns);
+		insert.Cast<MySQLInsert>().copy_session = copy_insert->copy_session;
+		insert.children.push_back(*plan);
+		return insert;
+	}
 	// the binder moves the default expressions of the columns not specified in the INSERT into the input projection
 	unordered_set<idx_t> unspecified_columns;
 	for (auto &col : op.table.GetColumns().Physical()) {

@@ -34,6 +34,9 @@ public:
 
 	MySQLConnection &GetConnection(ClientContext &context);
 	uint64_t GetConnectionId();
+	//! DDL statements commit the transaction in MySQL, start another one so that the statements that follow can be
+	//! rolled back
+	void RestartAfterDDL(ClientContext &context);
 	static MySQLTransaction &Get(ClientContext &context, Catalog &catalog);
 	AccessMode GetAccessMode() const {
 		return access_mode;
