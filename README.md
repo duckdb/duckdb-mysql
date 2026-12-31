@@ -104,6 +104,36 @@ COPY mysql_db.tbl TO 'data.parquet';
 COPY mysql_db.tbl FROM 'data.parquet';
 ```
 
+###### COPY FROM DATABASE
+```sql
+COPY FROM DATABASE mysql_db TO duckdb_db;
+COPY FROM DATABASE duckdb_db TO mysql_db;
+```
+
+Objects that the target database cannot represent are skipped, and a warning is written to the DuckDB log for each of them. The `duckdb` shell prints the warnings, other clients can read them after `CALL enable_logging(level = 'warning')` with `FROM duckdb_logs()`.
+
+|                    | MySQL to DuckDB                                                                        | DuckDB to MySQL                                                                                   |
+|--------------------|----------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------|
+| Schemas            | every attached MySQL database, except for the system ones, becomes a schema (use the `SCHEMA` option of `ATTACH` to choose them) | the `main` schema is copied to the database from the connection string, other schemas become MySQL databases; nested schemas are skipped |
+| Tables             | copied                                                                                 | copied, types without a MySQL equivalent are stored as text                                       |
+| Default values     | copied if DuckDB can evaluate them                                                     | constant values, `current_date` and `current_timestamp` are copied                                |
+| Generated columns  | become regular columns with the computed values                                        | become regular columns with the computed values                                                   |
+| Constraints        | `PRIMARY KEY`, `UNIQUE` (as an index) and `NOT NULL` are copied                        | copied, except for `CHECK` constraints that MySQL can evaluate differently                        |
+| Collations         | not copied                                                                             | not copied, the tables get a binary collation so that strings are compared as in DuckDB           |
+| Comments           | copied for tables and columns                                                          | copied for tables, columns and indexes                                                            |
+| Views              | copied if DuckDB can bind them                                                         | copied if MySQL can use them                                                                      |
+| Indexes            | copied, except for `FULLTEXT` and `SPATIAL` indexes, and expressions that DuckDB cannot bind or, in unique indexes, can evaluate differently | copied, except for expressions that MySQL does not support (MariaDB supports none) or, in unique indexes, can evaluate differently |
+| Triggers           | skipped                                                                                | skipped                                                                                           |
+| Other objects      | stored routines, events and MariaDB sequences are skipped, `AUTO_INCREMENT` and `ON UPDATE` are not copied | sequences, types and macros are skipped                                               |
+
+Views that use objects of another attached database are skipped. The SQL of a view is translated, but a view can still return different results, e.g. the default collations of MySQL ignore the case of strings.
+
+String columns that are part of a key get a limited length in MySQL (up to 768 characters), and only the start of long strings is indexed by other indexes.
+
+The statement fails if the target already has an object with the same name, or if a row cannot be copied (e.g. an incomplete date such as `2026-01-00` in MySQL, or a `NaN` in DuckDB). Nothing is copied to DuckDB then. MySQL cannot roll back the creation of tables: no rows are copied, but the empty tables and views remain if the error is in a row.
+
+Copying between two MySQL databases is not covered by the above.
+
 ###### UPDATE
 ```sql
 UPDATE mysql_db.tbl SET name='Woohoo' WHERE id=42;

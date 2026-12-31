@@ -20,6 +20,18 @@ MySQLSchemaSet::MySQLSchemaSet(Catalog &catalog, vector<string> schemas_to_load_
     : MySQLCatalogSet(catalog), schemas_to_load(std::move(schemas_to_load_p)) {
 }
 
+bool MySQLSchemaSet::IncludesSchema(const string &name) const {
+	if (schemas_to_load.empty()) {
+		return true;
+	}
+	for (auto &schema : schemas_to_load) {
+		if (StringUtil::CIEquals(schema, name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void MySQLSchemaSet::LoadEntries(MySQLTransaction &transaction) {
 	string query = R"(
 SELECT schema_name

@@ -70,6 +70,11 @@ public:
 	//! Convert a statement to a MySQL-compatible SQL string
 	static vector<string> ToStatements(ClientContext &context, const MySQLVersion &version,
 	                                   const SQLStatement &statement);
+	//! Convert a query node to a MySQL-compatible SQL string without looking up its tables: they do not have to
+	//! exist in MySQL, and their zero dates are not replaced with NULLs
+	static string ToSQL(ClientContext &context, const MySQLVersion &version, const QueryNode &node);
+	//! Convert an expression to a MySQL-compatible SQL string
+	static string ToSQL(ClientContext &context, const MySQLVersion &version, const ParsedExpression &expr);
 
 private:
 	string WriteQueryNode(const QueryNode &node);

@@ -1,0 +1,142 @@
+# name: test/sql/attach_copy_database_mariadb.test
+# description: COPY FROM DATABASE with objects that only MariaDB has, or that it does not support
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+require-env MARIADB_SERVER
+
+# MariaDB does not have indexes on expressions
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysql' AS setup (TYPE MYSQL)
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_server')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_server_src')
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_server')
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_server_src')
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_server' AS s (TYPE MYSQL, SCHEMA 'duckdb_copy_server')
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_server_src' AS s_src (TYPE MYSQL, SCHEMA 'duckdb_copy_server_src')
+
+statement ok
+ATTACH ':memory:' AS d_src
+
+statement ok
+CREATE TABLE d_src.t (i INTEGER, t VARCHAR)
+
+statement ok
+INSERT INTO d_src.t VALUES (1, 'a')
+
+statement ok
+CREATE INDEX expression_idx ON d_src.t ((i + 1), t)
+
+statement ok
+CREATE UNIQUE INDEX unique_expression_idx ON d_src.t ((i + 2))
+
+statement ok
+CREATE UNIQUE INDEX bad_unique_idx ON d_src.t ((i / 2))
+
+statement ok
+CREATE INDEX bad_function_idx ON d_src.t (strip_accents(t))
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE d_src TO s
+
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' ORDER BY ALL
+----
+skipped index "bad_function_idx": MariaDB does not support indexes on expressions
+skipped index "bad_unique_idx": MariaDB does not support indexes on expressions
+skipped index "expression_idx": MariaDB does not support indexes on expressions
+skipped index "unique_expression_idx": MariaDB does not support indexes on expressions
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+FROM s.t
+----
+1	a
+
+# sequences and system-versioned tables
+statement ok
+CALL mysql_execute('s_src', 'CREATE SEQUENCE seq')
+
+statement ok
+CALL mysql_execute('s_src', 'CREATE TABLE versioned_t (i INT, j JSON, c INT CHECK (c > 0)) WITH SYSTEM VERSIONING')
+
+statement ok
+CALL mysql_execute('s_src', 'INSERT INTO versioned_t VALUES (1, ''{}'', 1), (2, ''{}'', 1)')
+
+statement ok
+CALL mysql_execute('s_src', 'DELETE FROM versioned_t WHERE i = 2')
+
+# the check that MariaDB adds to JSON columns is not reported
+statement ok
+CALL mysql_execute('s_src', 'CREATE TABLE json_t (j JSON)')
+
+# binary default values (only newer versions report them reliably), and a default value that uses a sequence
+statement ok
+CALL mysql_execute('s_src', 'CREATE TABLE defaults_t (i INT, b VARBINARY(5) DEFAULT x''00ff'', b2 VARBINARY(5) DEFAULT x''ff'', e VARBINARY(5) DEFAULT '''', s BIGINT DEFAULT (nextval(seq)))')
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement ok
+COPY FROM DATABASE s_src TO d
+
+query I
+SELECT split_part(message, ': ', 2) FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' AND NOT regexp_matches(message, 'column "b2?"') ORDER BY ALL
+----
+column "s" of table "duckdb_copy_server_src.defaults_t" is copied without its default value
+skipped sequence "duckdb_copy_server_src.seq"
+table "duckdb_copy_server_src.versioned_t" is copied without its CHECK constraints
+
+statement ok
+CALL disable_logging()
+
+query III
+FROM d.duckdb_copy_server_src.versioned_t
+----
+1	{}	1
+
+statement ok
+INSERT INTO d.duckdb_copy_server_src.defaults_t (i) VALUES (1)
+
+# a default value that is not copied is NULL, it is never another value
+query IIIII
+SELECT i, coalesce(b = '\x00\xFF'::BLOB, true), coalesce(b2 = '\xFF'::BLOB, true), e = ''::BLOB, s FROM d.duckdb_copy_server_src.defaults_t
+----
+1	true	true	true	NULL
+
+# cleanup
+
+statement ok
+DETACH s
+
+statement ok
+DETACH s_src
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_server')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_server_src')
+
+statement ok
+DETACH setup
