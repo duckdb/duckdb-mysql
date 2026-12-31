@@ -354,7 +354,8 @@ MYSQL *MySQLUtils::Connect(const string &dsn, const string &attach_path) {
 
 string MySQLUtils::WriteIdentifier(const string &identifier) {
 	using namespace dbconnector::query;
-	auto config = QueryWriter::CreateConfig('`', QuoteEscapeStyle::BACKSLASH);
+	// backslashes are regular characters in quoted identifiers, a backtick is escaped by doubling it
+	auto config = QueryWriter::CreateConfig('`', QuoteEscapeStyle::DOUBLE_QUOTE);
 	return QueryWriter::WriteQuotedAndEscaped(config, identifier);
 }
 

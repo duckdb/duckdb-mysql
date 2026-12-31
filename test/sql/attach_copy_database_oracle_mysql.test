@@ -1,0 +1,154 @@
+# name: test/sql/attach_copy_database_oracle_mysql.test
+# description: COPY FROM DATABASE with objects that only Oracle MySQL has
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+require-env ORACLE_MYSQL_SERVER
+
+# indexes on expressions
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysql' AS setup (TYPE MYSQL)
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_server')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_server_src')
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_server')
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_server_src')
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_server' AS s (TYPE MYSQL, SCHEMA 'duckdb_copy_server')
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_server_src' AS s_src (TYPE MYSQL, SCHEMA 'duckdb_copy_server_src')
+
+statement ok
+ATTACH ':memory:' AS d_src
+
+statement ok
+CREATE TABLE d_src.t (i INTEGER, t VARCHAR)
+
+statement ok
+INSERT INTO d_src.t VALUES (1, 'a')
+
+statement ok
+CREATE INDEX expression_idx ON d_src.t ((i + 1), t)
+
+statement ok
+CREATE UNIQUE INDEX unique_expression_idx ON d_src.t ((i + 2))
+
+statement ok
+CREATE UNIQUE INDEX bad_unique_idx ON d_src.t ((i / 2))
+
+statement ok
+CREATE INDEX bad_function_idx ON d_src.t (strip_accents(t))
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE d_src TO s
+
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' ORDER BY ALL
+----
+skipped index "bad_function_idx": Expression of functional index 'bad_function_idx' contains a disallowed function.
+skipped index "bad_unique_idx": MySQL can evaluate the unique key (i / 2) differently
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+FROM s.t
+----
+1	a
+
+query III
+SELECT * FROM mysql_query('s', 'SELECT index_name, CAST(non_unique AS CHAR), expression FROM information_schema.statistics WHERE table_schema = ''duckdb_copy_server'' ORDER BY index_name, seq_in_index')
+----
+expression_idx	1	(`i` + 1)
+expression_idx	1	NULL
+unique_expression_idx	0	(`i` + 2)
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO t VALUES (1, ''b'')')
+----
+Duplicate entry
+
+statement ok
+CALL mysql_execute('s_src', 'CREATE TABLE t (i INT, v VARCHAR(10), KEY expression_idx ((i + 1), v), UNIQUE KEY bad_unique_idx ((i + 2)), KEY bad_function_idx ((conv(i, 10, 2))), KEY string_idx ((concat(v, ''it''''s''))), KEY invisible_idx (i) INVISIBLE)')
+
+statement ok
+CALL mysql_execute('s_src', 'INSERT INTO t VALUES (1, ''a'')')
+
+# binary default values are not reported by the server
+statement ok
+CALL mysql_execute('s_src', 'CREATE TABLE defaults_t (i INT, b VARBINARY(5) DEFAULT x''00ff'')')
+
+statement ok
+CALL mysql_execute('s_src', 'CREATE TABLE invisible_t (i INT, h INT INVISIBLE)')
+
+statement ok
+CALL mysql_execute('s_src', 'INSERT INTO invisible_t (i, h) VALUES (1, 2)')
+
+statement ok
+CALL mysql_execute('s_src', 'CREATE TABLE check_t (c INT CHECK (c > 0))')
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement ok
+COPY FROM DATABASE s_src TO d
+
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' ORDER BY ALL
+----
+column "b" of table "duckdb_copy_server_src.defaults_t" is copied without its default value: MySQL does not report the default values of binary columns reliably
+skipped index "duckdb_copy_server_src.t.bad_function_idx": Scalar Function with name conv does not exist!
+skipped index "duckdb_copy_server_src.t.bad_unique_idx": DuckDB can evaluate the unique key (`i` + 2) differently
+table "duckdb_copy_server_src.check_t" is copied without its CHECK constraints
+
+statement ok
+CALL disable_logging()
+
+query II
+SELECT index_name, expressions FROM duckdb_indexes() WHERE database_name = 'd' ORDER BY ALL
+----
+expression_idx	['((i + 1))', v]
+invisible_idx	[i]
+string_idx	['(concat(v, \'it\'\'s\'))']
+
+query II
+FROM d.duckdb_copy_server_src.t
+----
+1	a
+
+query II
+FROM d.duckdb_copy_server_src.invisible_t
+----
+1	2
+
+# cleanup
+
+statement ok
+DETACH s
+
+statement ok
+DETACH s_src
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_server')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_server_src')
+
+statement ok
+DETACH setup

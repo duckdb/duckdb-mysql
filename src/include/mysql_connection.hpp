@@ -49,6 +49,12 @@ struct OwnedMySQLConnection {
 	MYSQL *connection;
 };
 
+//! An error returned by the server (or by the client library) for a query
+struct MySQLQueryError {
+	unsigned int code = 0;
+	string message;
+};
+
 struct MySQLConnectionInitOptions {
 	MySQLTypeConfig type_config;
 	string time_zone;
@@ -72,6 +78,8 @@ public:
 	void Initialize(ClientContext &context, const MySQLConnectionInitOptions &options);
 	void Execute(ClientContext &context, const string &query);
 	void Execute(ClientContext &context, const string &query, const vector<Value> &params);
+	//! Runs a query with the text protocol, returns false (and sets the error) if the server rejects it
+	bool TryExecute(ClientContext &context, const string &query, MySQLQueryError &error);
 	//! Not streamed result is read eagerly into a buffer-managed collection
 	unique_ptr<MySQLResult> Query(ClientContext &context, const string &query,
 	                              MySQLResultStreaming streaming = MySQLResultStreaming::FORCE_MATERIALIZATION);

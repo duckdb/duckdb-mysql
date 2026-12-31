@@ -1,0 +1,498 @@
+# name: test/sql/attach_copy_database_duckdb_to_mysql.test
+# description: COPY FROM DATABASE from DuckDB to MySQL with all kinds of DuckDB objects
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysql' AS setup (TYPE MYSQL)
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_d2m')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_d2m_other')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_d2m_empty')
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_d2m')
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement ok
+USE d
+
+# schemas become MySQL databases
+statement ok
+CREATE SCHEMA duckdb_copy_d2m_other
+
+statement ok
+CREATE TABLE duckdb_copy_d2m_other.other_t (i INTEGER)
+
+statement ok
+INSERT INTO duckdb_copy_d2m_other.other_t VALUES (1)
+
+statement ok
+CREATE VIEW duckdb_copy_d2m_other.other_v AS SELECT * FROM d.duckdb_copy_d2m_other.other_t
+
+statement ok
+CREATE INDEX other_idx ON duckdb_copy_d2m_other.other_t (i)
+
+statement ok
+CREATE SCHEMA duckdb_copy_d2m_empty
+
+# MySQL has a database with this name
+statement ok
+CREATE SCHEMA sys
+
+statement ok
+CREATE TABLE sys.sys_t (i INTEGER)
+
+# objects that MySQL does not have
+statement ok
+CREATE SEQUENCE seq
+
+statement ok
+CREATE TYPE mood AS ENUM ('happy', 'sad')
+
+statement ok
+CREATE TYPE int_alias AS INTEGER
+
+statement ok
+CREATE MACRO add_one(a) AS a + 1
+
+statement ok
+CREATE MACRO table_macro(a) AS TABLE SELECT a AS a
+
+# tables: types
+statement ok
+CREATE TABLE types_t (
+	bl BOOLEAN, i8 TINYINT, i16 SMALLINT, i32 INTEGER, i64 BIGINT, i128 HUGEINT, u8 UTINYINT, u16 USMALLINT, u32 UINTEGER,
+	u64 UBIGINT, u128 UHUGEINT, f FLOAT, d DOUBLE, n DECIMAL(10, 2), n38 DECIMAL(38, 35),
+	t VARCHAR, b BLOB, dt DATE, tm TIME, ts TIMESTAMP, ts_s TIMESTAMP_S, ts_ms TIMESTAMP_MS, ts_ns TIMESTAMP_NS,
+	ts_tz TIMESTAMPTZ, iv INTERVAL, u UUID, bits BIT, m mood, ia int_alias, l INTEGER[], a INTEGER[2], s STRUCT(x INTEGER),
+	mp MAP(INTEGER, INTEGER))
+
+statement ok
+INSERT INTO types_t VALUES (
+	true, -128, -32768, 2, 9223372036854775807, -170141183460469231731687303715884105727, 255, 65535, 4294967295, 18446744073709551615, 340282366920938463463374607431768211455,
+	1.5, 2.5, 3.25, 1.00000000000000000000000000000000001, 'te\xt''"🦆', '\x00\xFF''',
+	'2020-01-02', '03:04:05.123456', '2020-01-02 03:04:05.123456', '2020-01-02 03:04:05', '2020-01-02 03:04:05.123', '2020-01-02 03:04:05.123456789',
+	'2020-01-02 03:04:05+00', INTERVAL 1 DAY, '00000000-0000-0000-0000-000000000001', '101', 'sad', 7, [1, 2], [3, 4], {'x': 5}, MAP {6: 7})
+
+statement ok
+INSERT INTO types_t (i32) VALUES (NULL)
+
+# tables: defaults, the bad_* ones cannot be used in MySQL
+statement ok
+CREATE TABLE defaults_t (
+	id INTEGER, i INTEGER DEFAULT 5, bl BOOLEAN DEFAULT true, e INTEGER DEFAULT (1 + 2), t VARCHAR DEFAULT 'it''s \ b',
+	b BLOB DEFAULT '\x00\xFF'::BLOB, r DOUBLE DEFAULT 1.5, dt DATE DEFAULT DATE '2020-01-02', l INTEGER[] DEFAULT [1, 2],
+	n INTEGER DEFAULT NULL, m mood DEFAULT 'sad', ts TIMESTAMP DEFAULT now(), ts2 TIMESTAMP DEFAULT TIMESTAMP '2020-01-02 03:04:05', bad_seq INTEGER DEFAULT nextval('seq'), bad_nan DOUBLE DEFAULT 'nan', bad_random DOUBLE DEFAULT random())
+
+statement ok
+INSERT INTO defaults_t (id, bad_nan) VALUES (1, NULL)
+
+statement ok
+INSERT INTO defaults_t (id, i, t, bad_nan) VALUES (3, NULL, NULL, NULL)
+
+# tables: constraints
+statement ok
+CREATE TABLE parent_t (a INTEGER, b INTEGER, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO parent_t VALUES (1, 2)
+
+statement ok
+CREATE TABLE constraints_t (
+	id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER UNIQUE, n DECIMAL(10, 2), dt DATE, t VARCHAR,
+	nc VARCHAR COLLATE NOCASE,
+	FOREIGN KEY (a, b) REFERENCES parent_t (a, b),
+	UNIQUE (a, t),
+	CHECK (a > 0 AND b BETWEEN 0 AND 10),
+	CHECK (t IN ('x', 'X') OR t IS NULL),
+	CHECK (n > 9),
+	CHECK (dt < DATE '2030-01-01'),
+	CHECK (a / 2 > 0.4),
+	CHECK (regexp_matches(t, 'x')))
+
+statement ok
+INSERT INTO constraints_t VALUES (0, 1, 2, 10, '2020-01-02', 'x', 'X')
+
+# strings that are only equal in the default collation of MySQL
+statement ok
+CREATE TABLE self_t (id VARCHAR PRIMARY KEY, parent VARCHAR REFERENCES self_t (id))
+
+statement ok
+INSERT INTO self_t VALUES ('a', NULL), ('A', NULL)
+
+statement ok
+INSERT INTO self_t VALUES ('b', 'A'), ('b ', 'a')
+
+# generated columns
+statement ok
+CREATE TABLE generated_t (a INTEGER, g DOUBLE GENERATED ALWAYS AS (a / 2), z INTEGER)
+
+statement ok
+INSERT INTO generated_t VALUES (1, 10)
+
+# names that have to be escaped
+statement ok
+CREATE TABLE "quoted `t\" ("a `b" INTEGER, "select" INTEGER)
+
+statement ok
+INSERT INTO "quoted `t\" VALUES (1, 2)
+
+# more than 64 KB
+statement ok
+CREATE TABLE long_t (t VARCHAR)
+
+statement ok
+INSERT INTO long_t VALUES (repeat('x', 100000))
+
+# views: a_view depends on a view that comes later, the bad_* ones cannot be used in MySQL
+statement ok
+CREATE VIEW z_view AS SELECT i32 + 1 AS x, t FROM types_t WHERE t LIKE 'te%'
+
+statement ok
+CREATE VIEW a_view (y) AS SELECT x FROM d.main.z_view
+
+statement ok
+CREATE VIEW other_schema_view AS SELECT o.i, (SELECT count(*) FROM parent_t) AS c FROM duckdb_copy_d2m_other.other_t o
+
+statement ok
+CREATE VIEW cte_view AS WITH c AS (SELECT a, b FROM d.main.parent_t) SELECT c.a, sum(c.b) AS s FROM c GROUP BY c.a ORDER BY c.a LIMIT 5
+
+statement ok
+CREATE VIEW function_view AS SELECT a / 2 AS half, lower('ABC') AS l FROM parent_t
+
+statement ok
+CREATE VIEW bad_macro_view AS SELECT add_one(1) AS a
+
+statement ok
+CREATE VIEW bad_function_view AS SELECT * FROM range(3)
+
+statement ok
+CREATE VIEW bad_syntax_view AS SELECT * EXCLUDE (a) FROM parent_t
+
+statement ok
+CREATE VIEW bad_operator_view AS SELECT a ^ 2 AS x FROM parent_t
+
+statement ok
+CREATE VIEW bad_missing_function_view AS SELECT list_sum([a]) AS x FROM parent_t
+
+statement ok
+CREATE VIEW bad_dependent_view AS SELECT * FROM bad_function_view
+
+# indexes
+statement ok
+CREATE INDEX multi_idx ON types_t (i32, t)
+
+statement ok
+CREATE UNIQUE INDEX unique_idx ON types_t (i64)
+
+statement ok
+CREATE INDEX blob_idx ON types_t (b)
+
+statement ok
+CREATE INDEX "quoted `idx" ON "quoted `t\" ("a `b")
+
+statement ok
+CREATE TRIGGER trg AFTER INSERT ON types_t FOR EACH STATEMENT INSERT INTO parent_t VALUES (100, 100)
+
+# comments
+statement ok
+COMMENT ON TABLE types_t IS 'it''s a comment'
+
+statement ok
+COMMENT ON COLUMN types_t.i32 IS 'column comment'
+
+statement ok
+COMMENT ON INDEX multi_idx IS 'index comment'
+
+statement ok
+COMMENT ON VIEW z_view IS 'view comment'
+
+statement ok
+USE memory
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_d2m' AS s (TYPE MYSQL)
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE d TO s
+
+# everything that was not copied is reported
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs()
+WHERE message LIKE 'COPY FROM DATABASE: %' ORDER BY ALL
+----
+column "bad_nan" of table "defaults_t" is copied without its default value: MySQL does not support the value nan
+column "bad_random" of table "defaults_t" is copied without its default value: random() is not a constant
+column "bad_seq" of table "defaults_t" is copied without its default value: Sequence with name seq does not exist!
+column "nc" of table "constraints_t" is copied without its collation
+column "ts_ns" of table "types_t" is copied with a precision of microseconds
+generated column "g" of table "generated_t" is copied as a regular column
+skipped macro "add_one": MySQL does not support macros
+skipped macro "table_macro": MySQL does not support macros
+skipped schema "sys": MySQL has a system database with this name, its objects are not copied
+skipped sequence "seq": DuckDB sequences cannot be copied
+skipped trigger "trg": DuckDB triggers cannot be copied
+skipped type "int_alias": MySQL does not support user-defined types
+skipped type "mood": MySQL does not support user-defined types
+skipped view "bad_dependent_view": it uses "bad_function_view", which is not copied
+skipped view "bad_function_view": "range"(3) cannot be translated to MySQL
+skipped view "bad_macro_view": it uses the macro "add_one"
+skipped view "bad_missing_function_view": FUNCTION duckdb_copy_d2m.list_sum does not exist
+skipped view "bad_operator_view": (a ^ 2) cannot be translated to MySQL
+skipped view "bad_syntax_view": * EXCLUDE (a) cannot be translated to MySQL
+table "constraints_t" is copied without the constraint CHECK(((a / 2) > 0.4)): MySQL can evaluate it differently
+table "constraints_t" is copied without the constraint CHECK(regexp_matches(t, 'x')): MySQL can evaluate it differently
+view "function_view" is copied, but MySQL can evaluate these functions differently: /, lower
+view "z_view" is copied without its comment
+
+statement ok
+CALL disable_logging()
+
+# the copy does not depend on the source
+statement ok
+DETACH d
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_d2m' AS s (TYPE MYSQL)
+
+query III
+SELECT * FROM mysql_query('s', 'SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema LIKE ''duckdb_copy_d2m%'' ORDER BY table_schema, table_name')
+----
+duckdb_copy_d2m	a_view	VIEW
+duckdb_copy_d2m	constraints_t	BASE TABLE
+duckdb_copy_d2m	cte_view	VIEW
+duckdb_copy_d2m	defaults_t	BASE TABLE
+duckdb_copy_d2m	function_view	VIEW
+duckdb_copy_d2m	generated_t	BASE TABLE
+duckdb_copy_d2m	long_t	BASE TABLE
+duckdb_copy_d2m	other_schema_view	VIEW
+duckdb_copy_d2m	parent_t	BASE TABLE
+duckdb_copy_d2m	quoted `t\	BASE TABLE
+duckdb_copy_d2m	self_t	BASE TABLE
+duckdb_copy_d2m	types_t	BASE TABLE
+duckdb_copy_d2m	z_view	VIEW
+duckdb_copy_d2m_other	other_t	BASE TABLE
+duckdb_copy_d2m_other	other_v	VIEW
+
+query I
+SELECT * FROM mysql_query('s', 'SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE ''duckdb_copy_d2m%'' ORDER BY schema_name')
+----
+duckdb_copy_d2m
+duckdb_copy_d2m_empty
+duckdb_copy_d2m_other
+
+query IIIIIIIIIIIIIIIIIIIIIIIIIIIIIII
+SELECT * EXCLUDE (i128, u128) FROM s.types_t WHERE bl
+----
+true	-128	-32768	2	9223372036854775807	255	65535	4294967295	18446744073709551615	1.5	2.5	3.25	1.00000000000000000000000000000000001	te\xt'"🦆	\x00\xFF\x27	2020-01-02	03:04:05.123456	2020-01-02 03:04:05.123456	2020-01-02 03:04:05	2020-01-02 03:04:05.123	2020-01-02 03:04:05.123457	2020-01-02 03:04:05	1 day	00000000-0000-0000-0000-000000000001	101	sad	7	[1, 2]	[3, 4]	{'x': 5}	{6=7}
+
+# these are stored exactly, but are read as DOUBLE
+query II
+SELECT * FROM mysql_query('s', 'SELECT CAST(i128 AS CHAR), CAST(u128 AS CHAR) FROM types_t WHERE bl')
+----
+-170141183460469231731687303715884105727	340282366920938463463374607431768211455
+
+query II
+SELECT count(*), count(i32) FROM s.types_t
+----
+2	1
+
+# NULL is not replaced with the default value of the column
+query IIIIIIIIIIIIIIII
+SELECT id, i, bl, e, t, b, r, dt, l, n, m, ts IS NULL, ts2, bad_seq IS NULL, bad_nan, bad_random IS NULL FROM s.defaults_t ORDER BY id
+----
+1	5	true	3	it's \ b	\x00\xFF	1.5	2020-01-02	[1, 2]	NULL	sad	0	2020-01-02 03:04:05	0	NULL	0
+3	NULL	true	3	NULL	\x00\xFF	1.5	2020-01-02	[1, 2]	NULL	sad	0	2020-01-02 03:04:05	0	NULL	0
+
+# the defaults are the ones of MySQL
+statement ok
+CALL mysql_execute('s', 'INSERT INTO defaults_t (id) VALUES (2)')
+
+query IIIIIIIIIIIIIIII
+SELECT id, i, bl, e, t, b, r, dt, l, n, m, ts > TIMESTAMP '2025-01-01', ts2, bad_seq, bad_nan, bad_random FROM s.defaults_t WHERE id = 2
+----
+2	5	true	3	it's \ b	\x00\xFF	1.5	2020-01-02	[1, 2]	NULL	sad	1	2020-01-02 03:04:05	NULL	NULL	NULL
+
+# the trigger did not fire
+query II
+FROM s.parent_t
+----
+1	2
+
+query IIIIIII
+FROM s.constraints_t
+----
+0	1	2	10.00	2020-01-02	x	X
+
+query II
+SELECT id, parent FROM s.self_t ORDER BY hex(id)
+----
+A	NULL
+a	NULL
+b	A
+b 	a
+
+query III
+FROM s.generated_t
+----
+1	0.5	10
+
+query II
+FROM s."quoted `t\"
+----
+1	2
+
+query I
+SELECT length(t) FROM s.long_t
+----
+100000
+
+query I
+FROM s.duckdb_copy_d2m_other.other_t
+----
+1
+
+# views
+query I
+FROM s.a_view
+----
+3
+
+query II
+FROM s.z_view
+----
+3	te\xt'"🦆
+
+query II
+FROM s.other_schema_view
+----
+1	1
+
+query II
+FROM s.cte_view
+----
+1	2
+
+query II
+FROM s.function_view
+----
+0.5000	abc
+
+query I
+FROM s.duckdb_copy_d2m_other.other_v
+----
+1
+
+# comments
+query I
+SELECT comment FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'duckdb_copy_d2m' AND table_name = 'types_t'
+----
+it's a comment
+
+query II
+SELECT column_name, comment FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'duckdb_copy_d2m' AND table_name = 'types_t' AND comment != ''
+----
+i32	column comment
+
+query IIIII
+SELECT * FROM mysql_query('s', 'SELECT table_name, index_name, CAST(non_unique AS CHAR), GROUP_CONCAT(column_name ORDER BY seq_in_index), MAX(IF(index_comment = '''', ''no comment'', index_comment)) FROM information_schema.statistics WHERE table_schema LIKE ''duckdb_copy_d2m%'' AND index_name LIKE ''%idx'' GROUP BY table_name, index_name, non_unique ORDER BY index_name')
+----
+types_t	blob_idx	1	b	no comment
+types_t	multi_idx	1	i32,t	index comment
+other_t	other_idx	1	i	no comment
+quoted `t\	quoted `idx	1	a `b	no comment
+types_t	unique_idx	0	i64	no comment
+
+# the constraints that were copied are enforced
+statement error
+CALL mysql_execute('s', 'INSERT INTO parent_t VALUES (1, 2)')
+----
+Duplicate entry
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a) VALUES (2, NULL)')
+----
+cannot be null
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a, b) VALUES (2, 1, 2)')
+----
+Duplicate entry
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a, t) VALUES (2, 1, ''x'')')
+----
+Duplicate entry
+
+statement ok
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a, t) VALUES (2, 1, ''X'')')
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a, b) VALUES (3, 5, 5)')
+----
+foreign key constraint fails
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a) VALUES (3, 0)')
+----
+<REGEX>:.*(violated|failed).*
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a, t) VALUES (3, 1, ''z'')')
+----
+<REGEX>:.*(violated|failed).*
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a, n) VALUES (3, 1, 9)')
+----
+<REGEX>:.*(violated|failed).*
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO constraints_t (id, a, dt) VALUES (3, 1, ''2030-01-01'')')
+----
+<REGEX>:.*(violated|failed).*
+
+statement error
+CALL mysql_execute('s', 'INSERT INTO self_t VALUES (''c'', ''missing'')')
+----
+foreign key constraint fails
+
+# the settings of the session are restored
+query II
+SELECT * FROM mysql_query('s', 'SELECT IF(@@SESSION.sql_mode = @@GLOBAL.sql_mode, ''restored'', ''changed''), IF(@@SESSION.foreign_key_checks, ''ON'', ''OFF'')')
+----
+restored	ON
+
+# cleanup
+
+statement ok
+DETACH s
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_d2m')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_d2m_other')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_d2m_empty')
+
+statement ok
+DETACH setup

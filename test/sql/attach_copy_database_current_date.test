@@ -1,0 +1,75 @@
+# name: test/sql/attach_copy_database_current_date.test
+# description: COPY FROM DATABASE with MySQL and DEFAULT current_date, which DuckDB implements in the icu extension
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+require icu
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysql' AS setup (TYPE MYSQL)
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_date')
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_date')
+
+statement ok
+ATTACH ':memory:' AS d1
+
+statement ok
+CREATE TABLE d1.t (i INTEGER, d DATE DEFAULT current_date, ts TIMESTAMP DEFAULT current_timestamp)
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_date' AS s (TYPE MYSQL, SCHEMA 'duckdb_copy_date')
+
+statement ok
+COPY FROM DATABASE d1 TO s
+
+statement ok
+CALL mysql_execute('s', 'INSERT INTO t (i) VALUES (1)')
+
+query I
+SELECT i FROM s.t WHERE d > '2025-01-01' AND ts > '2025-01-01'
+----
+1
+
+statement ok
+CALL mysql_execute('s', 'CREATE TABLE t2 (i INT, d DATE DEFAULT (curdate()))')
+
+statement ok
+ATTACH ':memory:' AS d2
+
+statement ok
+COPY FROM DATABASE s TO d2
+
+statement ok
+INSERT INTO d2.duckdb_copy_date.t2 (i) VALUES (1)
+
+query II
+SELECT i, d > DATE '2025-01-01' FROM d2.duckdb_copy_date.t2
+----
+1	true
+
+statement ok
+INSERT INTO d2.duckdb_copy_date.t (i) VALUES (2)
+
+query III
+SELECT i, d > '2025-01-01', ts > '2025-01-01' FROM d2.duckdb_copy_date.t ORDER BY i
+----
+1	true	true
+2	true	true
+
+# cleanup
+
+statement ok
+DETACH s
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_date')
+
+statement ok
+DETACH setup

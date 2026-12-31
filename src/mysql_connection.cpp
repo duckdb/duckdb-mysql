@@ -242,6 +242,21 @@ void MySQLConnection::Execute(ClientContext &context, const string &query, const
 	DrainResult(*result);
 }
 
+bool MySQLConnection::TryExecute(ClientContext &context, const string &query, MySQLQueryError &error) {
+	auto con = GetConn();
+	lock_guard<mutex> guard(query_lock);
+	if (MySQLConnection::DebugPrintQueries()) {
+		Printer::Print(query + "\n");
+	}
+	if (mysql_real_query(con, query.c_str(), query.size()) != 0) {
+		error.code = mysql_errno(con);
+		error.message = MySQLUtils::GetErrorMessage(con);
+		return false;
+	}
+	DrainBasicResult(context, query);
+	return true;
+}
+
 bool MySQLConnection::IsOpen() {
 	return connection.get() != nullptr;
 }

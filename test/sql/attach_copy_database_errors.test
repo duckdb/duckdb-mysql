@@ -1,0 +1,393 @@
+# name: test/sql/attach_copy_database_errors.test
+# description: COPY FROM DATABASE with MySQL - the errors that are not skipped, and copying the schema and the data
+# group: [sql]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysql' AS setup (TYPE MYSQL)
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_errors')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE IF EXISTS duckdb_copy_errors_new')
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_errors')
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_errors' AS s (TYPE MYSQL, SCHEMA 'duckdb_copy_errors')
+
+statement ok
+CREATE TABLE s.a_t (i INTEGER)
+
+statement ok
+INSERT INTO s.a_t VALUES (1)
+
+statement ok
+CALL mysql_execute('s', 'CREATE VIEW v AS SELECT i FROM a_t')
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement error
+COPY FROM DATABASE s TO s
+----
+FROM and TO databases are the same
+
+statement error
+COPY FROM DATABASE s TO missing_db
+----
+missing_db
+
+# the schema and the data can be copied separately
+statement ok
+COPY FROM DATABASE s TO d (SCHEMA)
+
+query I
+SELECT count(*) FROM d.duckdb_copy_errors.v
+----
+0
+
+statement ok
+COPY FROM DATABASE s TO d (DATA)
+
+query I
+FROM d.duckdb_copy_errors.v
+----
+1
+
+# a name that is taken in the target is an error
+statement error
+COPY FROM DATABASE s TO d
+----
+already exists
+
+# back to MySQL: the tables of the other schema get into the database with its name
+statement error
+COPY FROM DATABASE d TO s
+----
+Cannot copy table "a_t": the target MySQL database "duckdb_copy_errors" has an object with this name
+
+query I
+FROM s.a_t
+----
+1
+
+# nothing is created if one of the names is taken
+statement ok
+ATTACH ':memory:' AS d2
+
+statement ok
+CREATE TABLE d2.a_first (i INTEGER)
+
+statement ok
+CREATE TABLE d2.v (i INTEGER)
+
+statement error
+COPY FROM DATABASE d2 TO s
+----
+Cannot copy table "v": the target MySQL database "duckdb_copy_errors" has an object with this name
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'a_first'
+----
+0
+
+# tables that the target does not have are skipped when only the data is copied
+statement ok
+DROP TABLE d2.v
+
+statement ok
+CREATE TABLE d2.a_t (i INTEGER)
+
+statement ok
+INSERT INTO d2.a_t VALUES (2)
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE d2 TO s (DATA)
+
+statement ok
+CREATE TABLE s.z_t (i INTEGER)
+
+statement ok
+COPY FROM DATABASE s TO d (DATA)
+
+query I
+SELECT message FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' ORDER BY ALL
+----
+COPY FROM DATABASE: skipped the rows of table "a_first": the table does not exist in the target database
+COPY FROM DATABASE: skipped the rows of table "duckdb_copy_errors.z_t": the table does not exist in the target database
+
+statement ok
+CALL disable_logging()
+
+query I
+FROM s.a_t ORDER BY i
+----
+1
+2
+
+query I
+FROM d.duckdb_copy_errors.a_t ORDER BY i
+----
+1
+1
+2
+
+# the target table has other columns
+statement ok
+ALTER TABLE d2.a_t ADD COLUMN j INTEGER
+
+statement error
+COPY FROM DATABASE d2 TO s (DATA)
+----
+Cannot copy table "a_t": the table in the target database does not have the column "j"
+
+statement ok
+CALL mysql_execute('s', 'ALTER TABLE a_t ADD COLUMN h INT DEFAULT 7 FIRST, ADD COLUMN j INT, ADD COLUMN g INT AS (i + 1) STORED')
+
+statement ok
+DELETE FROM s.a_t
+
+statement ok
+CALL mysql_clear_cache()
+
+statement ok
+COPY FROM DATABASE d2 TO s (DATA)
+
+query IIII
+SELECT h, i, j, g FROM s.a_t
+----
+7	2	NULL	3
+
+# a row that cannot be copied from MySQL is an error, nothing is copied then
+statement ok
+ATTACH ':memory:' AS d3
+
+statement ok
+CALL mysql_execute('s', 'CREATE TABLE zz_t (d DATE NOT NULL)')
+
+statement ok
+BEGIN
+
+statement ok
+CALL mysql_execute('s', 'SET SESSION sql_mode = ''''')
+
+statement ok
+CALL mysql_execute('s', 'INSERT INTO zz_t VALUES (''2026-01-00'')')
+
+statement ok
+CALL mysql_execute('s', 'SET SESSION sql_mode = DEFAULT')
+
+statement ok
+COMMIT
+
+statement error
+COPY FROM DATABASE s TO d3
+----
+Conversion Error
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'd3'
+----
+0
+
+statement ok
+DROP TABLE s.zz_t
+
+# a row that cannot be copied to MySQL is an error: no rows are copied, but MySQL cannot roll back the tables
+statement ok
+CREATE TABLE d3.b_t (i INTEGER)
+
+statement ok
+INSERT INTO d3.b_t VALUES (1)
+
+statement ok
+CREATE TABLE d3.c_t (r DOUBLE)
+
+statement ok
+INSERT INTO d3.c_t VALUES ('nan')
+
+statement error
+COPY FROM DATABASE d3 TO s
+----
+nan
+
+query I
+SELECT count(*) FROM s.b_t
+----
+0
+
+query I
+SELECT count(*) FROM s.c_t
+----
+0
+
+# the settings of the session are restored
+query II
+SELECT * FROM mysql_query('s', 'SELECT IF(@@SESSION.sql_mode LIKE ''%NO_AUTO_VALUE_ON_ZERO%'', ''changed'', ''restored''), IF(@@SESSION.foreign_key_checks, ''ON'', ''OFF'')')
+----
+restored	ON
+
+statement ok
+DROP TABLE s.b_t
+
+statement ok
+DROP TABLE s.c_t
+
+# a transaction: the rows are rolled back
+statement ok
+UPDATE d3.c_t SET r = 1
+
+statement ok
+BEGIN
+
+statement ok
+COPY FROM DATABASE d3 TO s
+
+query I
+FROM s.c_t
+----
+1.0
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM s.c_t
+----
+0
+
+statement ok
+DROP TABLE s.b_t
+
+statement ok
+DROP TABLE s.c_t
+
+# schemas that are not attached
+statement ok
+CREATE SCHEMA d3.duckdb_copy_errors_new
+
+statement ok
+CREATE TABLE d3.duckdb_copy_errors_new.n_t (i INTEGER)
+
+statement ok
+CREATE SCHEMA d3.parent
+
+statement ok
+CREATE SCHEMA d3.parent.child
+
+statement ok
+CREATE TABLE d3.parent.child.n_t (i INTEGER)
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+COPY FROM DATABASE d3 TO s
+
+query I
+SELECT message FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE%' ORDER BY ALL
+----
+COPY FROM DATABASE: skipped schema "child": MySQL does not have nested schemas, its objects are not copied
+COPY FROM DATABASE: skipped schema "duckdb_copy_errors_new": the target database is attached with a list of schemas without this one, its objects are not copied
+COPY FROM DATABASE: skipped schema "parent": the target database is attached with a list of schemas without this one, its objects are not copied
+
+statement ok
+CALL disable_logging()
+
+query I
+SELECT * FROM mysql_query('s', 'SELECT schema_name FROM information_schema.schemata WHERE schema_name IN (''parent'', ''duckdb_copy_errors_new'')')
+----
+
+query I
+FROM s.c_t
+----
+1.0
+
+# two schemas that are copied to the same database
+statement ok
+CREATE SCHEMA d3.duckdb_copy_errors
+
+statement ok
+CREATE VIEW d3.duckdb_copy_errors.c_t AS SELECT 1 AS i
+
+statement error
+COPY FROM DATABASE d3 TO s
+----
+Cannot copy view "c_t": two schemas are copied to the MySQL database "duckdb_copy_errors", and both have an object with this name
+
+statement ok
+DROP SCHEMA d3.duckdb_copy_errors CASCADE
+
+# no default database
+statement ok
+ATTACH 'host=localhost user=root port=0' AS no_db (TYPE MYSQL)
+
+statement error
+COPY FROM DATABASE d3 TO no_db
+----
+Cannot copy the schema "main": no database was provided in the connection string of the MySQL database
+
+statement ok
+DETACH no_db
+
+# a read-only target
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_errors' AS ro (TYPE MYSQL, READ_ONLY)
+
+statement error
+COPY FROM DATABASE d3 TO ro
+----
+read-only
+
+statement ok
+DETACH ro
+
+# empty databases
+statement ok
+ATTACH ':memory:' AS empty_d
+
+statement ok
+COPY FROM DATABASE empty_d TO s
+
+statement ok
+CALL mysql_execute('setup', 'CREATE DATABASE duckdb_copy_errors_new')
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=duckdb_copy_errors_new' AS empty_s (TYPE MYSQL, SCHEMA 'duckdb_copy_errors_new')
+
+statement ok
+COPY FROM DATABASE empty_s TO empty_d
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'empty_d'
+----
+0
+
+# cleanup
+
+statement ok
+DETACH empty_s
+
+statement ok
+DETACH s
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_errors')
+
+statement ok
+CALL mysql_execute('setup', 'DROP DATABASE duckdb_copy_errors_new')
+
+statement ok
+DETACH setup

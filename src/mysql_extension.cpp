@@ -12,6 +12,7 @@
 #include "mysql_scanner.hpp"
 #include "mysql_storage.hpp"
 #include "storage/mysql_connection_pool.hpp"
+#include "storage/mysql_copy_database.hpp"
 #include "storage/mysql_optimizer.hpp"
 
 using namespace duckdb;
@@ -222,6 +223,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	OptimizerExtension mysql_optimizer;
 	mysql_optimizer.optimize_function = MySQLOptimizer::Optimize;
 	OptimizerExtension::Register(config, std::move(mysql_optimizer));
+	MySQLCopyDatabase::Register(config);
 }
 
 void MysqlScannerExtension::Load(ExtensionLoader &loader) {

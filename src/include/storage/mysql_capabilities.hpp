@@ -11,6 +11,7 @@
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/parser/column_list.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/parser/query_node.hpp"
@@ -21,6 +22,9 @@
 #include "mysql_version.hpp"
 
 namespace duckdb {
+
+//! Whether MySQL has the function with the semantics that it has in DuckDB (possibly after MySQLSQLWriter rewrites it)
+bool MySQLSupportsFunction(const FunctionExpression &func);
 
 class MySQLCapabilities {
 	MySQLVersion version;
